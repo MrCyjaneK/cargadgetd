@@ -95,8 +95,11 @@ func awaitChannel(ctx context.Context, wait time.Duration, lookup func() (uint8,
 			return 0, err
 		}
 		ch, err := lookup()
-		if !errors.Is(err, ErrNoChannel) {
-			return ch, err
+		if err != nil && !retrySDP(err) {
+			return 0, err
+		}
+		if err == nil {
+			return ch, nil
 		}
 		if misses%5 == 0 {
 			log.Printf("%v - retrying", err)
@@ -110,6 +113,40 @@ func awaitChannel(ctx context.Context, wait time.Duration, lookup func() (uint8,
 		case <-timer.C:
 		}
 	}
+}
+
+func retrySDP(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrNoChannel) {
+		return true
+	}
+	s := strings.ToLower(err.Error())
+	if !strings.Contains(s, "sdp connect") {
+		return false
+	}
+	return linkBusy(s)
+}
+
+func Temporary(err error) bool {
+	if err == nil {
+		return false
+	}
+	return linkBusy(strings.ToLower(err.Error()))
+}
+
+func linkBusy(s string) bool {
+	return strings.Contains(s, "host is down") ||
+		strings.Contains(s, "timeout") ||
+		strings.Contains(s, "timed out") ||
+		strings.Contains(s, "temporarily unavailable") ||
+		strings.Contains(s, "connection refused") ||
+		strings.Contains(s, "connection reset") ||
+		strings.Contains(s, "already in progress") ||
+		strings.Contains(s, "now in progress") ||
+		strings.Contains(s, "device or resource busy") ||
+		strings.Contains(s, "interrupted system call")
 }
 
 func bytesEqual(a, b []byte) bool {

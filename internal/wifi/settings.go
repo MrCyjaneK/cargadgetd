@@ -25,11 +25,21 @@ func serviceReady(dump, ssid string) bool {
 			continue
 		}
 		switch fieldString(chunk, "State") {
-		case "online", "ready", "association", "configuration":
+		case "online", "ready":
 			return true
 		}
 	}
 	return false
+}
+
+func serviceState(dump, ssid string) string {
+	ssid = strings.TrimSpace(ssid)
+	for _, chunk := range strings.Split(dump, "/net/connman/service/")[1:] {
+		if fieldString(chunk, "Name") == ssid {
+			return fieldString(chunk, "State")
+		}
+	}
+	return ""
 }
 
 func fieldString(chunk, key string) string {

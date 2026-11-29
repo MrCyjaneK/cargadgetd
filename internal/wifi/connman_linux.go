@@ -86,16 +86,33 @@ func Connect(ctx context.Context, ssid, pass string) error {
 			}
 			return err
 		}
-		if err := scanWifi(ctx); err != nil && ctx.Err() == nil {
-			return err
+		dump, derr := gdbus(ctx, "call", "--system", "--dest", "net.connman",
+			"--object-path", "/", "--timeout", "10",
+			"--method", "net.connman.Manager.GetServices")
+		if derr == nil && serviceReady(dump, ssid) {
+			return nil
 		}
-		last = connectService(ctx, path)
-		if !wifiNoCarrier(last) {
-			return last
+		state := ""
+		if derr == nil {
+			state = serviceState(dump, ssid)
 		}
-		if !logged {
-			log.Printf("wifi: %s not visible yet", ssid)
-			logged = true
+		// A scan while ConnMan is already associating drops the attempt.
+		if state != "association" && state != "configuration" {
+			if err := scanWifi(ctx); err != nil && ctx.Err() == nil {
+				return err
+			}
+			last = connectService(ctx, path)
+			if last != nil && !wifiNoCarrier(last) && !wifiInProgress(last) {
+				return last
+			}
+			if wifiNoCarrier(last) && !logged {
+				log.Printf("wifi: %s not visible yet", ssid)
+				logged = true
+			}
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
 		}
 	}
 }
@@ -127,10 +144,14 @@ func connectService(ctx context.Context, path string) error {
 	_, err := gdbus(ctx, "call", "--system", "--dest", "net.connman",
 		"--object-path", path, "--timeout", "35",
 		"--method", "net.connman.Service.Connect")
-	if err != nil && !strings.Contains(err.Error(), "AlreadyConnected") {
+	if err != nil && !strings.Contains(err.Error(), "AlreadyConnected") && !wifiInProgress(err) {
 		return err
 	}
 	return nil
+}
+
+func wifiInProgress(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "InProgress")
 }
 
 func setAutoConnect(ctx context.Context, path string, on bool) {

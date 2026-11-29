@@ -14,6 +14,7 @@ const (
 	idVersion  = 4
 	idVersionR = 5
 	idConnect  = 6
+	idStartR   = 7
 	idPing     = 8
 	idPong     = 9
 	idReject   = 10
@@ -106,6 +107,10 @@ func versionBody(req []byte) []byte {
 	b = appendKeyVarint(b, 2, min)
 	b = appendKeyVarint(b, 4, statusOK)
 	return b
+}
+
+func startBody() []byte {
+	return appendKeyVarint(nil, 3, uint64(statusOK))
 }
 
 func statusBody(code int32) []byte {

@@ -3,109 +3,123 @@
 package wpp
 
 import (
-	"bufio"
-	"encoding/hex"
+	"context"
 	"fmt"
-	"io"
-	"net"
-	"os"
-	"strconv"
 	"strings"
+
+	"github.com/godbus/dbus/v5"
 )
 
 // Wait blocks until BlueZ reports that the adapter changed power or this
-// peer connected or appeared. There is no timer. The read sits in the kernel
-// until a signal arrives.
+// peer connected, paired, or appeared. There is no timer. The read sits in
+// the daemon until a matching signal arrives.
 func Wait(mac string) error {
-	c, err := net.Dial("unix", systemBusPath())
+	conn, err := dbus.ConnectSystemBus()
 	if err != nil {
 		return fmt.Errorf("wpp: system bus: %w", err)
 	}
-	defer c.Close()
-	r := bufio.NewReader(c)
-	if err := authExternal(c, r); err != nil {
-		return err
+	defer conn.Close()
+	rules := [][]dbus.MatchOption{
+		{
+			dbus.WithMatchSender("org.bluez"),
+			dbus.WithMatchInterface("org.freedesktop.DBus.Properties"),
+			dbus.WithMatchMember("PropertiesChanged"),
+		},
+		{
+			dbus.WithMatchSender("org.bluez"),
+			dbus.WithMatchInterface("org.freedesktop.DBus.ObjectManager"),
+			dbus.WithMatchMember("InterfacesAdded"),
+		},
 	}
-	dev := "dev_" + devSuffix(mac)
-	if err := call(c, r, 1, "Hello", "", ""); err != nil {
-		return err
-	}
-	rules := []string{
-		"type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",
-		"type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesAdded'",
-	}
-	for i, rule := range rules {
-		if err := call(c, r, uint32(i+2), "AddMatch", "s", rule); err != nil {
-			return err
-		}
-	}
-	for {
-		msg, err := readMsg(r)
-		if err != nil {
+	for _, rule := range rules {
+		if err := conn.AddMatchSignal(rule...); err != nil {
 			return fmt.Errorf("wpp: bluetooth wait: %w", err)
 		}
-		if bluezWake(msg, dev) {
+	}
+	ch := make(chan *dbus.Signal, 16)
+	conn.Signal(ch)
+	dev := "dev_" + devSuffix(mac)
+	for sig := range ch {
+		if wakeSignal(sig, dev) {
 			return nil
 		}
 	}
+	return fmt.Errorf("wpp: bluetooth wait: system bus closed")
 }
 
-func systemBusPath() string {
-	for _, p := range []string{"/run/dbus/system_bus_socket", "/var/run/dbus/system_bus_socket"} {
-		if _, err := os.Stat(p); err == nil {
-			return p
-		}
+func wakeSignal(sig *dbus.Signal, dev string) bool {
+	if sig == nil {
+		return false
 	}
-	return "/run/dbus/system_bus_socket"
+	switch sig.Name {
+	case "org.freedesktop.DBus.Properties.PropertiesChanged":
+		if len(sig.Body) < 2 {
+			return false
+		}
+		changed, ok := sig.Body[1].(map[string]dbus.Variant)
+		if !ok {
+			return false
+		}
+		if _, ok := changed["Powered"]; ok {
+			return true
+		}
+		if dev == "" || !strings.Contains(string(sig.Path), dev) {
+			return false
+		}
+		_, conn := changed["Connected"]
+		_, paired := changed["Paired"]
+		return conn || paired
+	case "org.freedesktop.DBus.ObjectManager.InterfacesAdded":
+		if len(sig.Body) < 1 || dev == "" {
+			return false
+		}
+		path, ok := sig.Body[0].(dbus.ObjectPath)
+		if !ok {
+			return false
+		}
+		return strings.Contains(string(path), dev)
+	default:
+		return false
+	}
 }
 
-func authExternal(w io.Writer, r *bufio.Reader) error {
-	uid := strconv.Itoa(os.Geteuid())
-	line := "\x00AUTH EXTERNAL " + hex.EncodeToString([]byte(uid)) + "\r\n"
-	if _, err := io.WriteString(w, line); err != nil {
-		return fmt.Errorf("wpp: system bus: %w", err)
+func getProp(ctx context.Context, path, iface, name string) (dbus.Variant, error) {
+	conn, err := dbus.ConnectSystemBus()
+	if err != nil {
+		return dbus.Variant{}, fmt.Errorf("wpp: system bus: %w", err)
 	}
-	for {
-		s, err := r.ReadString('\n')
-		if err != nil {
-			return fmt.Errorf("wpp: system bus: %w", err)
+	defer conn.Close()
+	var v dbus.Variant
+	err = conn.Object("org.bluez", dbus.ObjectPath(path)).CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, iface, name).Store(&v)
+	if err != nil {
+		if ctx.Err() != nil {
+			return dbus.Variant{}, ctx.Err()
 		}
-		s = strings.TrimRight(s, "\r\n")
-		switch {
-		case strings.HasPrefix(s, "OK"):
-			if _, err := io.WriteString(w, "BEGIN\r\n"); err != nil {
-				return fmt.Errorf("wpp: system bus: %w", err)
-			}
-			return nil
-		case strings.HasPrefix(s, "REJECTED"), strings.HasPrefix(s, "ERROR"):
-			return fmt.Errorf("wpp: system bus: %s", s)
-		}
+		return dbus.Variant{}, err
 	}
+	return v, nil
 }
 
-func call(w io.Writer, r *bufio.Reader, serial uint32, member, sig, arg string) error {
-	msg := methodCall(serial, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", member, sig, arg)
-	if _, err := w.Write(msg); err != nil {
-		return fmt.Errorf("wpp: system bus: %w", err)
+func propString(ctx context.Context, path, iface, name string) (string, error) {
+	v, err := getProp(ctx, path, iface, name)
+	if err != nil {
+		return "", err
 	}
-	// AddMatch replies can arrive after the signals they enable. The wait
-	// loop frames those. Hello must complete before any other call.
-	if member != "Hello" {
-		return nil
+	s, ok := v.Value().(string)
+	if !ok {
+		return "", fmt.Errorf("wpp: %s is %T", name, v.Value())
 	}
-	for {
-		got, err := readMsg(r)
-		if err != nil {
-			return fmt.Errorf("wpp: system bus: %w", err)
-		}
-		if len(got) < 2 {
-			continue
-		}
-		switch got[1] {
-		case 2:
-			return nil
-		case 3:
-			return fmt.Errorf("wpp: system bus: hello rejected")
-		}
+	return s, nil
+}
+
+func propBool(ctx context.Context, path, iface, name string) (bool, error) {
+	v, err := getProp(ctx, path, iface, name)
+	if err != nil {
+		return false, err
 	}
+	b, ok := v.Value().(bool)
+	if !ok {
+		return false, fmt.Errorf("wpp: %s is %T", name, v.Value())
+	}
+	return b, nil
 }

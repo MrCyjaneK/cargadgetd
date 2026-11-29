@@ -99,6 +99,7 @@ func main() {
 		defer rw.Close()
 		if c, ok := rw.(net.Conn); ok {
 			armProjectionTCP(c)
+			rw = session.WrapWifi(c)
 		}
 		log.Printf("HU connected from %s", peer)
 		if strings.HasPrefix(listen, "ffs://") {
@@ -114,7 +115,11 @@ func main() {
 		md := session.NewMD(rw, ssl, log.Default())
 		md.SetUSBBulk(strings.HasPrefix(listen, "ffs://"))
 		mdMu.md = md
-		defer func() { mdMu.md = nil }()
+		defer func() {
+			if mdMu.md == md {
+				mdMu.md = nil
+			}
+		}()
 		runSession(md, strings.HasPrefix(listen, "ffs://"))
 	}
 
@@ -668,10 +673,6 @@ func runSession(md *session.MD, usbPace bool) {
 				if d > 150*time.Millisecond {
 					live.NotePipeSlow()
 				}
-			}
-			// Steady CBR frames are ~20KB. Log IDRs and scene changes above that.
-			if len(au) > 48*1024 {
-				log.Printf("large video AU %dB", len(au))
 			}
 			if audioOpened.Load() && md.AudioFocusGranted() && !usbPace {
 				sendMix(1, ts)

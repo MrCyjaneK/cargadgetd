@@ -38,8 +38,6 @@ type Daemon struct {
 	Listen    string
 	Control   string
 	Certs     string
-	// Debug logs GAL traffic, USB transfers, and the old unhandled capture
-	// into the daemon log. Off leaves the existing log lines alone.
 	Debug bool
 }
 

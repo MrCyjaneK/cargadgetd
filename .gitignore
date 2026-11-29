@@ -32,7 +32,7 @@ _out/
 cargadgetd-sfcomp
 *.o
 moc_*
-Makefile
+ui/sfos/cargadgetd/Makefile
 *.list
 _out
 ui/sfos/cargadgetd/cargadgetd

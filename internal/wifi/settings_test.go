@@ -39,6 +39,10 @@ func TestServiceReady(t *testing.T) {
 	if !serviceReady(car, "Orange") {
 		t.Fatal("cell")
 	}
+	joining := "(objectpath '/net/connman/service/wifi_blow', {'Name': <'BLOW-CarConnect-89EA'>, 'State': <'association'>})"
+	if serviceReady(joining, "BLOW-CarConnect-89EA") {
+		t.Fatal("association")
+	}
 }
 
 func TestServiceSettings(t *testing.T) {

@@ -3,46 +3,70 @@
 package wpp
 
 import (
-	"bufio"
-	"net"
-	"os"
 	"testing"
-	"time"
+
+	"github.com/godbus/dbus/v5"
 )
 
-func TestSystemBusHello(t *testing.T) {
-	bus := systemBusPath()
-	if _, err := os.Stat(bus); err != nil {
-		t.Skip("no system bus")
+func TestWakeSignal(t *testing.T) {
+	dev := "dev_DC_56_7B_68_B1_28"
+	rssi := &dbus.Signal{
+		Path: dbus.ObjectPath("/org/bluez/hci1/" + dev),
+		Name: "org.freedesktop.DBus.Properties.PropertiesChanged",
+		Body: []any{"org.bluez.Device1", map[string]dbus.Variant{"RSSI": dbus.MakeVariant(int16(-40))}, []string{}},
 	}
-	c, err := net.Dial("unix", bus)
+	if wakeSignal(rssi, dev) {
+		t.Fatal("rssi")
+	}
+	powered := &dbus.Signal{
+		Path: "/org/bluez/hci1",
+		Name: "org.freedesktop.DBus.Properties.PropertiesChanged",
+		Body: []any{"org.bluez.Adapter1", map[string]dbus.Variant{"Powered": dbus.MakeVariant(true)}, []string{}},
+	}
+	if !wakeSignal(powered, dev) {
+		t.Fatal("powered")
+	}
+	conn := &dbus.Signal{
+		Path: dbus.ObjectPath("/org/bluez/hci1/" + dev),
+		Name: "org.freedesktop.DBus.Properties.PropertiesChanged",
+		Body: []any{"org.bluez.Device1", map[string]dbus.Variant{"Connected": dbus.MakeVariant(true)}, []string{}},
+	}
+	if !wakeSignal(conn, dev) {
+		t.Fatal("connected")
+	}
+	paired := &dbus.Signal{
+		Path: dbus.ObjectPath("/org/bluez/hci1/" + dev),
+		Name: "org.freedesktop.DBus.Properties.PropertiesChanged",
+		Body: []any{"org.bluez.Device1", map[string]dbus.Variant{"Paired": dbus.MakeVariant(true)}, []string{}},
+	}
+	if !wakeSignal(paired, dev) {
+		t.Fatal("paired")
+	}
+	other := &dbus.Signal{
+		Path: "/org/bluez/hci1/dev_11_22_33_44_55_66",
+		Name: "org.freedesktop.DBus.Properties.PropertiesChanged",
+		Body: []any{"org.bluez.Device1", map[string]dbus.Variant{"Connected": dbus.MakeVariant(true)}, []string{}},
+	}
+	if wakeSignal(other, dev) {
+		t.Fatal("other device")
+	}
+	added := &dbus.Signal{
+		Path: "/",
+		Name: "org.freedesktop.DBus.ObjectManager.InterfacesAdded",
+		Body: []any{dbus.ObjectPath("/org/bluez/hci1/" + dev), map[string]map[string]dbus.Variant{}},
+	}
+	if !wakeSignal(added, dev) {
+		t.Fatal("added")
+	}
+}
+
+func TestSystemBusConnect(t *testing.T) {
+	conn, err := dbus.ConnectSystemBus()
 	if err != nil {
+		t.Skip(err)
+	}
+	defer conn.Close()
+	if err := conn.AddMatchSignal(dbus.WithMatchSender("org.bluez")); err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
-	if err := c.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	r := bufio.NewReader(c)
-	if err := authExternal(c, r); err != nil {
-		t.Fatal(err)
-	}
-	if err := call(c, r, 1, "Hello", "", ""); err != nil {
-		t.Fatal(err)
-	}
-	if err := call(c, r, 2, "AddMatch", "s", "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'"); err != nil {
-		t.Fatal(err)
-	}
-	msg, err := readMsg(r)
-	if err != nil {
-		if ne, ok := err.(net.Error); ok && ne.Timeout() {
-			t.Log("hello accepted, no bluez signal before deadline")
-			return
-		}
-		t.Fatal(err)
-	}
-	if msg[1] == 3 {
-		t.Fatalf("bus error: %q", msg)
-	}
-	t.Logf("uid handshake ok, next message type %d len %d", msg[1], len(msg))
 }

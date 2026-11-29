@@ -3,15 +3,17 @@
 package wpp
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"os"
-	"os/exec"
 	"strings"
 	"time"
 
+	"errors"
+
+	"github.com/godbus/dbus/v5"
 	"golang.org/x/sys/unix"
 )
 
@@ -56,13 +58,12 @@ func findAdapter(ctx context.Context) (path, addr string, err error) {
 	var last error
 	for i := 0; i < 8; i++ {
 		p := fmt.Sprintf("/org/bluez/hci%d", i)
-		out, err := gdbus(ctx, "call", "--system", "--dest", "org.bluez", "--object-path", p,
-			"--method", "org.freedesktop.DBus.Properties.Get", "org.bluez.Adapter1", "Address")
+		mac, err := propString(ctx, p, "org.bluez.Adapter1", "Address")
 		if err != nil {
 			last = err
 			continue
 		}
-		if mac := macIn(out); mac != "" {
+		if mac != "" {
 			return p, mac, nil
 		}
 	}
@@ -73,7 +74,7 @@ func findAdapter(ctx context.Context) (path, addr string, err error) {
 }
 
 func requirePowered(ctx context.Context, adapter string) error {
-	on, err := adapterPowered(ctx, adapter)
+	on, err := propBool(ctx, adapter, "org.bluez.Adapter1", "Powered")
 	if err != nil {
 		return fmt.Errorf("wpp: bluetooth: %w", err)
 	}
@@ -83,93 +84,50 @@ func requirePowered(ctx context.Context, adapter string) error {
 	return nil
 }
 
-func adapterPowered(ctx context.Context, adapter string) (bool, error) {
-	out, err := gdbus(ctx, "call", "--system", "--dest", "org.bluez", "--object-path", adapter,
-		"--method", "org.freedesktop.DBus.Properties.Get", "org.bluez.Adapter1", "Powered")
-	if err != nil {
-		return false, err
-	}
-	return strings.Contains(out, "<true>"), nil
-}
-
 func ensureDevice(ctx context.Context, adapter, mac string) error {
 	path := adapter + "/dev_" + devSuffix(mac)
 	paired, exists, err := devicePaired(ctx, path)
 	if err != nil {
 		return err
 	}
-	if !exists {
-		if err := discover(ctx, adapter, path); err != nil {
-			return err
-		}
-		paired, exists, err = devicePaired(ctx, path)
-		if err != nil {
-			return err
-		}
-		if !exists {
-			return fmt.Errorf("wpp: %s did not appear", mac)
-		}
-	}
-	if paired {
-		return nil
-	}
-	pctx, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
-	if _, err := gdbus(pctx, "call", "--system", "--dest", "org.bluez", "--object-path", path,
-		"--method", "org.bluez.Device1.Pair"); err != nil {
-		return fmt.Errorf("wpp: pair %s: %w", mac, err)
+	if !exists || !paired {
+		return fmt.Errorf("wpp: %s is not paired; pair it in system settings", mac)
 	}
 	return nil
 }
 
 func devicePaired(ctx context.Context, path string) (paired, exists bool, err error) {
-	out, err := gdbus(ctx, "call", "--system", "--dest", "org.bluez", "--object-path", path,
-		"--method", "org.freedesktop.DBus.Properties.Get", "org.bluez.Device1", "Paired")
+	on, err := propBool(ctx, path, "org.bluez.Device1", "Paired")
 	if err != nil {
 		if unknownObject(err) {
 			return false, false, nil
 		}
 		return false, false, err
 	}
-	return strings.Contains(out, "<true>"), true, nil
+	return on, true, nil
+}
+
+func dbusErrName(err error) string {
+	var ptr *dbus.Error
+	if errors.As(err, &ptr) && ptr != nil {
+		return ptr.Name
+	}
+	var val dbus.Error
+	if errors.As(err, &val) {
+		return val.Name
+	}
+	return ""
 }
 
 func unknownObject(err error) bool {
+	switch dbusErrName(err) {
+	case "org.freedesktop.DBus.Error.UnknownObject", "org.freedesktop.DBus.Error.UnknownMethod", "org.freedesktop.DBus.Error.NoSuchObject":
+		return true
+	}
 	s := strings.ToLower(err.Error())
 	return strings.Contains(s, "unknownobject") || strings.Contains(s, "unknownmethod") ||
 		strings.Contains(s, "does not exist") || strings.Contains(s, "doesn't exist") ||
 		strings.Contains(s, "no such")
-}
-
-func discover(ctx context.Context, adapter, path string) error {
-	dctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	if _, err := gdbus(dctx, "call", "--system", "--dest", "org.bluez", "--object-path", adapter,
-		"--method", "org.bluez.Adapter1.StartDiscovery"); err != nil && !strings.Contains(err.Error(), "InProgress") {
-		return fmt.Errorf("wpp: discovery: %w", err)
-	}
-	defer func() {
-		stop, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer stopCancel()
-		_, _ = gdbus(stop, "call", "--system", "--dest", "org.bluez", "--object-path", adapter,
-			"--method", "org.bluez.Adapter1.StopDiscovery")
-	}()
-	tick := time.NewTicker(500 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		_, exists, err := devicePaired(dctx, path)
-		if err != nil && dctx.Err() == nil {
-			return err
-		}
-		if exists {
-			return nil
-		}
-		select {
-		case <-dctx.Done():
-			return fmt.Errorf("wpp: discovery timed out")
-		case <-tick.C:
-		}
-	}
 }
 
 func sdpChannel(ctx context.Context, local, remote [6]byte) (uint8, error) {
@@ -203,6 +161,26 @@ func sdpChannel(ctx context.Context, local, remote [6]byte) (uint8, error) {
 }
 
 func dialRFCOMM(ctx context.Context, local, remote [6]byte, channel uint8) (io.ReadWriteCloser, error) {
+	var last error
+	for attempt := 0; attempt < 6; attempt++ {
+		if attempt > 0 {
+			log.Printf("%v - retrying", last)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(400 * time.Millisecond):
+			}
+		}
+		rw, err := dialRFCOMMOnce(ctx, local, remote, channel)
+		if err == nil || !Temporary(err) {
+			return rw, err
+		}
+		last = err
+	}
+	return nil, last
+}
+
+func dialRFCOMMOnce(ctx context.Context, local, remote [6]byte, channel uint8) (io.ReadWriteCloser, error) {
 	fd, err := unix.Socket(unix.AF_BLUETOOTH, unix.SOCK_STREAM, unix.BTPROTO_RFCOMM)
 	if err != nil {
 		return nil, err
@@ -227,24 +205,4 @@ func dialRFCOMM(ctx context.Context, local, remote [6]byte, channel uint8) (io.R
 	_ = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_SNDTIMEO, &zero)
 	_ = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &zero)
 	return os.NewFile(uintptr(fd), "rfcomm"), nil
-}
-
-func gdbus(ctx context.Context, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "gdbus", args...)
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
-	err := cmd.Run()
-	out := buf.String()
-	if ctx.Err() != nil {
-		return out, ctx.Err()
-	}
-	if err != nil {
-		msg := strings.TrimSpace(out)
-		if msg == "" {
-			return out, err
-		}
-		return out, fmt.Errorf("%s", msg)
-	}
-	return out, nil
 }

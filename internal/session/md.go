@@ -390,14 +390,12 @@ func usbMediaGap() time.Duration {
 }
 
 func (m *MD) logTX(channel, flags uint8, n int) {
-	// Avoid flooding Sailfish journal with every media frame (was drowning
-	// useful protocol lines and made soaks hard to read).
 	if channel == 0 {
 		m.log.Printf("tx ch=%d flags=%#x len=%d", channel, flags, n)
 		return
 	}
 	c := m.txLogN.Add(1)
-	if c <= 3 || c%50 == 0 {
+	if (c <= 3 || c%50 == 0) && c <= 1000 {
 		m.log.Printf("tx ch=%d flags=%#x len=%d (n=%d)", channel, flags, n, c)
 	}
 }
@@ -658,11 +656,16 @@ func (m *MD) reader() error {
 			return err
 		default:
 		}
+		readStart := time.Now()
 		f, err := frame.Read(m.rw)
+		readDur := time.Since(readStart)
 		if err != nil {
 			m.log.Printf("handshake: read failed after %v frames=%d first=%v: %v",
 				time.Since(t0).Round(time.Millisecond), nFrames.Load(), gotFirst.Load(), err)
 			return err
+		}
+		if !m.usbBulk {
+			debugWifiWire("rx", f.Channel, f.Flags, aaWireLen(f), readDur)
 		}
 		nFrames.Add(1)
 		if gotFirst.CompareAndSwap(false, true) {
@@ -1069,7 +1072,7 @@ func (m *MD) onVideoAck() {
 	default:
 	}
 	n := m.ackLogN.Add(1)
-	if n <= 5 || n%25 == 0 {
+	if (n <= 5 || n%25 == 0) && n <= 1000 {
 		m.log.Printf("video MediaAck #%d (in_flight=%d)", n, m.videoInFlight.Load())
 	}
 	m.lastVideoAckUnix.Store(time.Now().UnixNano())

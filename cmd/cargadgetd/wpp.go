@@ -20,6 +20,7 @@ type wppOutcome int
 
 const (
 	wppAbsent wppOutcome = iota
+	wppRetry
 	wppHandshake
 	wppSession
 )
@@ -51,6 +52,11 @@ func runWPP(serve func(io.ReadWriteCloser, string)) {
 	misses := 0
 	for {
 		out := runWPPOnce(peer, serve)
+		if out == wppRetry {
+			log.Printf("wpp: link busy, dialing again")
+			time.Sleep(time.Second)
+			continue
+		}
 		var wait bool
 		wait, misses = wppNext(out, misses)
 		if !wait {
@@ -76,23 +82,33 @@ func runWPPOnce(peer string, serve func(io.ReadWriteCloser, string)) wppOutcome 
 	rw, err := wpp.Dial(ctx, peer)
 	if err != nil {
 		logWPP(err)
+		if wpp.Temporary(err) {
+			return wppRetry
+		}
 		return wppAbsent
 	}
 	defer rw.Close()
 	var gal galSession
-	err = wpp.Drive(ctx, rw, func(s wpp.Setup) error {
-		if err := wifi.Join(ctx, s.SSID, s.Pass); err != nil {
-			return err
-		}
-		d := net.Dialer{Timeout: 15 * time.Second}
-		c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(s.IP, strconv.Itoa(s.Port)))
+	gal.cancel = cancel
+	err = wpp.Drive(ctx, rw, func(current func() wpp.Setup) error {
+		s := current()
+		return wifi.Join(ctx, s.SSID, s.Pass)
+	}, func(current func() wpp.Setup) error {
+		c, err := dialProjection(ctx, current)
 		if err != nil {
 			return err
 		}
-		remote := c.RemoteAddr().String()
 		return gal.start(c, func() {
-			serve(c, remote)
-			cancel()
+			serve(c, c.RemoteAddr().String())
+		})
+	}, func(s wpp.Setup) error {
+		c, err := dialSetup(ctx, s)
+		if err != nil {
+			return err
+		}
+		log.Printf("wpp: projection follows %s", c.RemoteAddr())
+		return gal.start(c, func() {
+			serve(c, c.RemoteAddr().String())
 		})
 	})
 	if gal.running() {
@@ -108,6 +124,50 @@ func runWPPOnce(peer string, serve func(io.ReadWriteCloser, string)) wppOutcome 
 	return wppHandshake
 }
 
+func dialProjection(ctx context.Context, current func() wpp.Setup) (net.Conn, error) {
+	d := net.Dialer{Timeout: 14 * time.Second}
+	var last error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(time.Second):
+			}
+		}
+		s := current()
+		addr := net.JoinHostPort(s.IP, strconv.Itoa(s.Port))
+		c, err := d.DialContext(ctx, "tcp", addr)
+		if err == nil {
+			return c, nil
+		}
+		last = err
+		if attempt == 2 || !projRetry(err) {
+			return nil, err
+		}
+		log.Printf("wpp: dial tcp %s: %v - retrying", addr, err)
+	}
+	return nil, last
+}
+
+func dialSetup(ctx context.Context, s wpp.Setup) (net.Conn, error) {
+	d := net.Dialer{Timeout: 8 * time.Second}
+	addr := net.JoinHostPort(s.IP, strconv.Itoa(s.Port))
+	c, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func projRetry(err error) bool {
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "connection refused") ||
+		strings.Contains(s, "no route to host") ||
+		strings.Contains(s, "network is unreachable") ||
+		strings.Contains(s, "i/o timeout")
+}
+
 func logWPP(err error) {
 	msg := err.Error()
 	if strings.HasPrefix(msg, "wpp:") {
@@ -120,10 +180,13 @@ func logWPP(err error) {
 var errGALClosed = errors.New("wpp: bluetooth session closed")
 
 type galSession struct {
-	mu      sync.Mutex
-	stopped bool
-	c       io.Closer
-	done    chan struct{}
+	mu       sync.Mutex
+	stopped  bool
+	finished bool
+	gen      int
+	cancel   func()
+	c        io.Closer
+	done     chan struct{}
 }
 
 func (g *galSession) start(c net.Conn, serve func()) error {
@@ -133,13 +196,34 @@ func (g *galSession) start(c net.Conn, serve func()) error {
 		_ = c.Close()
 		return errGALClosed
 	}
+	if g.c != nil {
+		_ = g.c.Close()
+	}
+	g.gen++
+	gen := g.gen
 	g.c = c
-	g.done = make(chan struct{})
-	go func() {
-		defer close(g.done)
-		serve()
-	}()
+	if g.done == nil {
+		g.done = make(chan struct{})
+	}
+	done := g.done
+	cancel := g.cancel
 	g.mu.Unlock()
+	go func() {
+		serve()
+		g.mu.Lock()
+		last := gen == g.gen && !g.finished
+		if last {
+			g.finished = true
+		}
+		g.mu.Unlock()
+		if !last {
+			return
+		}
+		close(done)
+		if cancel != nil {
+			cancel()
+		}
+	}()
 	return nil
 }
 

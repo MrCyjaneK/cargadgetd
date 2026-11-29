@@ -68,14 +68,51 @@ func TestAwaitChannelRetriesMissingService(t *testing.T) {
 	}
 }
 
-func TestAwaitChannelStopsWhenNotConnected(t *testing.T) {
+func TestAwaitChannelRetriesConnect(t *testing.T) {
 	calls := 0
 	down := errors.New("wpp: sdp connect: host is down")
+	ch, err := awaitChannel(context.Background(), time.Millisecond, func() (uint8, error) {
+		calls++
+		if calls < 3 {
+			return 0, down
+		}
+		return 8, nil
+	})
+	if err != nil || ch != 8 || calls != 3 {
+		t.Fatalf("calls=%d ch=%d err=%v", calls, ch, err)
+	}
+}
+
+func TestRetrySDPBusy(t *testing.T) {
+	for _, msg := range []string{
+		"wpp: sdp connect: operation already in progress",
+		"wpp: sdp connect: operation now in progress",
+		"wpp: sdp connect: device or resource busy",
+		"wpp: rfcomm connect: interrupted system call",
+	} {
+		if !retrySDP(errors.New(msg)) && !Temporary(errors.New(msg)) {
+			t.Fatal(msg)
+		}
+		if !Temporary(errors.New(msg)) {
+			t.Fatal(msg)
+		}
+	}
+	if Temporary(errors.New("wpp: sdp bind: permission denied")) {
+		t.Fatal("bind")
+	}
+	if Temporary(errors.New("wpp: bluetooth is off")) {
+		t.Fatal("off")
+	}
+}
+
+func TestAwaitChannelStopsOnBindError(t *testing.T) {
+	calls := 0
+	bind := errors.New("wpp: sdp bind: permission denied")
 	_, err := awaitChannel(context.Background(), time.Second, func() (uint8, error) {
 		calls++
-		return 0, down
+		return 0, bind
 	})
-	if calls != 1 || !errors.Is(err, down) {
+	if calls != 1 || !errors.Is(err, bind) {
 		t.Fatalf("calls=%d err=%v", calls, err)
 	}
 }

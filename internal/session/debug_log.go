@@ -42,14 +42,15 @@ func (m *MD) debugOutbound(msg outMsg) {
 	m.debugMsg("tx", msg.channel, msg.flags, mt, body, true, detail, note)
 }
 
-// debugUSBPayload logs one decrypted (or still-clear) USB frame. The
-// FunctionFS line records the URB size and duration; this line is the
-// plaintext head. Decrypt is the session's real SSL_read, not a second one.
 func (m *MD) debugUSBPayload(dir string, channel, flags uint8, plain []byte, decrypted bool) {
-	if !debugOn() || !m.usbBulk {
+	if !debugOn() {
 		return
 	}
-	hit := m.dbg.Next(streamKey("usb/"+dir, channel, 0), time.Now())
+	transport := "wifi"
+	if m.usbBulk {
+		transport = "usb"
+	}
+	hit := m.dbg.Next(streamKey(transport+"/"+dir, channel, 0), time.Now())
 	if !hit.Emit {
 		return
 	}
@@ -59,14 +60,14 @@ func (m *MD) debugUSBPayload(dir string, channel, flags uint8, plain []byte, dec
 	}
 	switch {
 	case hit.Announce:
-		m.log.Printf("usb %s ch=%d flags=%#x len=%d head=%x%s (further packets ignored)",
-			dir, channel, flags, len(plain), debuglog.Head(plain, debuglog.HeadN), note)
+		m.log.Printf("%s %s ch=%d flags=%#x len=%d head=%x%s (further packets ignored)",
+			transport, dir, channel, flags, len(plain), debuglog.Head(plain, debuglog.HeadN), note)
 	case hit.Sampled:
-		m.log.Printf("usb %s ch=%d flags=%#x len=%d%s skipped=%d in %s",
-			dir, channel, flags, len(plain), note, hit.Skipped, hit.Elapsed.Round(time.Millisecond))
+		m.log.Printf("%s %s ch=%d flags=%#x len=%d%s skipped=%d in %s",
+			transport, dir, channel, flags, len(plain), note, hit.Skipped, hit.Elapsed.Round(time.Millisecond))
 	default:
-		m.log.Printf("usb %s ch=%d flags=%#x len=%d head=%x%s",
-			dir, channel, flags, len(plain), debuglog.Head(plain, debuglog.HeadN), note)
+		m.log.Printf("%s %s ch=%d flags=%#x len=%d head=%x%s",
+			transport, dir, channel, flags, len(plain), debuglog.Head(plain, debuglog.HeadN), note)
 	}
 }
 
