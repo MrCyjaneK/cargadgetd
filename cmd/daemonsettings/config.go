@@ -36,7 +36,7 @@ type coreState struct {
 	pcm        string
 	ffs        string
 	strict     bool
-	unhandled  string
+	debug      bool
 	loopback   bool
 	sink       string
 	player     string
@@ -149,6 +149,7 @@ type coreFile struct {
 		Listen    *string `yaml:"listen"`
 		Control   *string `yaml:"control"`
 		Certs     *string `yaml:"certs"`
+		Debug     *bool   `yaml:"debug"`
 	} `yaml:"daemon"`
 	Video *struct {
 		Encoder     *string `yaml:"encoder"`
@@ -179,8 +180,7 @@ type coreFile struct {
 		DropFrames *int    `yaml:"drop_frames"`
 	} `yaml:"shell"`
 	Apps *struct {
-		Strict       *bool   `yaml:"strict"`
-		UnhandledLog *string `yaml:"unhandled_log"`
+		Strict *bool `yaml:"strict"`
 	} `yaml:"apps"`
 	Music *struct {
 		Loopback *bool   `yaml:"loopback"`
@@ -219,6 +219,9 @@ func applyCore(path string, dst *coreState) {
 		}
 		if f.Daemon.Certs != nil && strings.TrimSpace(*f.Daemon.Certs) != "" {
 			dst.certs = rgh.Canonical(strings.TrimSpace(*f.Daemon.Certs))
+		}
+		if f.Daemon.Debug != nil {
+			dst.debug = *f.Daemon.Debug
 		}
 	}
 	if f.Shell != nil {
@@ -309,9 +312,6 @@ func applyCore(path string, dst *coreState) {
 	if f.Apps != nil {
 		if f.Apps.Strict != nil {
 			dst.strict = *f.Apps.Strict
-		}
-		if f.Apps.UnhandledLog != nil {
-			dst.unhandled = *f.Apps.UnhandledLog
 		}
 	}
 	if f.GPS != nil && f.GPS.Backend != nil && strings.TrimSpace(*f.GPS.Backend) != "" {

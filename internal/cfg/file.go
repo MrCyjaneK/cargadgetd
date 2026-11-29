@@ -26,6 +26,7 @@ type fileDaemon struct {
 	Listen    *string `yaml:"listen"`
 	Control   *string `yaml:"control"`
 	Certs     *string `yaml:"certs"`
+	Debug     *bool   `yaml:"debug"`
 }
 
 type fileVideo struct {
@@ -57,8 +58,7 @@ type fileGadget struct {
 }
 
 type fileApps struct {
-	Strict       *bool   `yaml:"strict"`
-	UnhandledLog *string `yaml:"unhandled_log"`
+	Strict *bool `yaml:"strict"`
 }
 
 type fileShell struct {
@@ -105,6 +105,9 @@ func (f fileConfig) merge(dst *Config) {
 		}
 		if d.Certs != nil {
 			dst.Daemon.Certs = *d.Certs
+		}
+		if d.Debug != nil {
+			dst.Daemon.Debug = *d.Debug
 		}
 	}
 	if f.Video != nil {
@@ -172,9 +175,6 @@ func (f fileConfig) merge(dst *Config) {
 		if a.Strict != nil {
 			dst.Apps.Strict = *a.Strict
 		}
-		if a.UnhandledLog != nil {
-			dst.Apps.UnhandledLog = *a.UnhandledLog
-		}
 	}
 	if f.Music != nil {
 		m := f.Music
@@ -227,6 +227,7 @@ type outDaemon struct {
 	Listen    string `yaml:"listen"`
 	Control   string `yaml:"control"`
 	Certs     string `yaml:"certs"`
+	Debug     bool   `yaml:"debug"`
 }
 
 type outVideo struct {
@@ -267,8 +268,7 @@ type outGPS struct {
 }
 
 type outApps struct {
-	Strict       bool   `yaml:"strict"`
-	UnhandledLog string `yaml:"unhandled_log"`
+	Strict bool `yaml:"strict"`
 }
 
 type outMusic struct {
@@ -284,6 +284,7 @@ func encodeYAML(c *Config) ([]byte, error) {
 			Listen:    c.Daemon.Listen,
 			Control:   c.Daemon.Control,
 			Certs:     c.Daemon.Certs,
+			Debug:     c.Daemon.Debug,
 		},
 		Video: outVideo{
 			Encoder:     c.Video.Encoder,
@@ -309,8 +310,7 @@ func encodeYAML(c *Config) ([]byte, error) {
 		Shell:  outShell{ID: c.Shell.ID, DropFrames: c.Shell.DropFrames},
 		GPS:    outGPS{Backend: c.GPS.Backend},
 		Apps: outApps{
-			Strict:       c.Apps.Strict,
-			UnhandledLog: c.Apps.UnhandledLog,
+			Strict: c.Apps.Strict,
 		},
 		Music: outMusic{Loopback: c.Music.Loopback, Sink: c.Music.Sink},
 	}

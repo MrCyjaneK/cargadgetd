@@ -1,62 +1,79 @@
 package session
 
 import (
-	"io"
+	"bytes"
+	"errors"
 	"log"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/cargadgetd/cargadgetd/internal/cfg"
+	"github.com/cargadgetd/cargadgetd/internal/frame"
 )
 
-func resetCaptureForTest() {
-	capMu.Lock()
-	if capFile != nil {
-		_ = capFile.Close()
-		capFile = nil
-	}
-	capPath = ""
-	capFail.Store(false)
-	capOnce.Store(false)
-	capMu.Unlock()
-}
-
-func TestUnhandledLogWritesSeparateFile(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "gal.log")
-	cfg.SetForTest(t, func(c *cfg.Config) { c.Apps.UnhandledLog = p })
-	t.Cleanup(resetCaptureForTest)
-
-	md := NewMD(nil, nil, log.New(io.Discard, "", 0))
+func TestCaptureFollowsDebugLog(t *testing.T) {
+	cfg.SetForTest(t, func(c *cfg.Config) { c.Daemon.Debug = true })
+	var buf bytes.Buffer
+	md := NewMD(nil, nil, log.New(&buf, "", 0))
 	if err := md.unhandled("input", 3, 0x8005, []byte{0x08, 0x01}); err != nil {
 		t.Fatal(err)
 	}
-	md.capturef("SENSOR", "NightData=day body=52020800")
-
-	b, err := os.ReadFile(p)
-	if err != nil {
-		t.Fatal(err)
+	md.capturef("SENSOR", "NightData=day")
+	s := buf.String()
+	if !strings.Contains(s, "capture UNHANDLED input ch=3 msg=0x8005") {
+		t.Fatalf("missing capture UNHANDLED:\n%s", s)
 	}
-	s := string(b)
-	if !strings.Contains(s, "UNHANDLED input ch=3 msg=0x8005") {
-		t.Fatalf("missing UNHANDLED:\n%s", s)
-	}
-	if !strings.Contains(s, "SENSOR NightData=day") {
+	if !strings.Contains(s, "capture SENSOR NightData=day") {
 		t.Fatalf("missing SENSOR:\n%s", s)
 	}
 }
 
-func TestUnhandledLogEmptyDisabled(t *testing.T) {
+func TestCaptureOffWithoutDebug(t *testing.T) {
 	cfg.SetForTest(t, nil)
-	t.Cleanup(resetCaptureForTest)
-	md := NewMD(nil, nil, log.New(io.Discard, "", 0))
-	if err := md.unhandled("ch", 9, 0x0001, []byte{0x00}); err != nil {
+	var buf bytes.Buffer
+	md := NewMD(nil, nil, log.New(&buf, "", 0))
+	md.capturef("SENSOR", "NightData=day")
+	if buf.Len() != 0 {
+		t.Fatalf("debug off wrote %q", buf.String())
+	}
+}
+
+func TestDebugMarksParsedAndUnhandled(t *testing.T) {
+	cfg.SetForTest(t, func(c *cfg.Config) { c.Daemon.Debug = true })
+	var buf bytes.Buffer
+	md := NewMD(nil, nil, log.New(&buf, "", 0))
+	bye := frame.PutU16(nil, MsgByeByeResponse)
+	if err := md.handle(0, 0, bye); err != nil {
 		t.Fatal(err)
 	}
-	if captureEnabled() {
-		t.Fatal("empty unhandled_log must disable capture")
+	unknown := append(frame.PutU16(nil, 0x00fe), 0x01)
+	if err := md.handle(4, frame.FlagEncrypted, unknown); err != nil {
+		t.Fatal(err)
+	}
+	s := buf.String()
+	if !strings.Contains(s, "rx parsed") || !strings.Contains(s, "not-decrypted") || !strings.Contains(s, "byebye response") {
+		t.Fatalf("parsed:\n%s", s)
+	}
+	if !strings.Contains(s, "rx unhandled ch=4") {
+		t.Fatalf("unhandled:\n%s", s)
+	}
+	if strings.Contains(strings.Split(s, "rx unhandled")[1], "not-decrypted") {
+		t.Fatalf("encrypted unhandled marked clear:\n%s", s)
+	}
+}
+
+func TestDebugCryptoFailLogsSSLOnly(t *testing.T) {
+	cfg.SetForTest(t, func(c *cfg.Config) { c.Daemon.Debug = true })
+	var buf bytes.Buffer
+	md := NewMD(nil, nil, log.New(&buf, "", 0))
+	md.debugCryptoFail("decrypt", 1, frame.FlagEncrypted, 4, []byte{1, 2, 3, 4, 5}, errors.New("ssl: SSL_read failed (1)"))
+	if !strings.Contains(buf.String(), "decrypt failed ch=1") {
+		t.Fatal(buf.String())
+	}
+	buf.Reset()
+	md.debugCryptoFail("encrypt", 1, frame.FlagEncrypted, 2, []byte{9, 9}, errors.New("write stall"))
+	if buf.Len() != 0 {
+		t.Fatalf("non-ssl error logged: %s", buf.String())
 	}
 }
 

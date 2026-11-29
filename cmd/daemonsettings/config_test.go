@@ -333,6 +333,51 @@ func TestCoreFirstRun(t *testing.T) {
 	}
 }
 
+func TestCoreDebugLogging(t *testing.T) {
+	dir := t.TempDir()
+	user := filepath.Join(dir, "config.yaml")
+	prevS, prevU := configSearch, configUser
+	t.Cleanup(func() {
+		configSearch, configUser = prevS, prevU
+	})
+	configUser = user
+	configSearch = []string{user}
+	row := -1
+	for i := 0; i < coreSettingsCount(); i++ {
+		if coreSettingsLabel(i) == "Debug logging" && coreSettingsType(i) == settingBool {
+			row = i
+		}
+		if coreSettingsLabel(i) == "Unhandled log" {
+			t.Fatal("unhandled log row remains")
+		}
+	}
+	if row < 0 {
+		t.Fatal("no debug logging row")
+	}
+	if coreSettingsGetBool(row) != 0 {
+		t.Fatal("debug logging default is on")
+	}
+	if coreSettingsSetBool(row, 1) != 0 {
+		t.Fatal(coreSettingsError())
+	}
+	if !loadCore().debug || coreSettingsGetBool(row) != 1 {
+		t.Fatal("debug logging was not stored")
+	}
+	b, err := os.ReadFile(user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), "debug: true") {
+		t.Fatalf("yaml:\n%s", b)
+	}
+	if coreSettingsSetBool(row, 0) != 0 {
+		t.Fatal(coreSettingsError())
+	}
+	if loadCore().debug {
+		t.Fatal("debug logging stayed on")
+	}
+}
+
 func TestSaveVideoSize(t *testing.T) {
 	dir := t.TempDir()
 	user := filepath.Join(dir, "config.yaml")

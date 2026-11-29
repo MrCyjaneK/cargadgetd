@@ -125,6 +125,7 @@ func (e *Endpoints) WriteWithYield(p []byte, yield func()) (int, error) {
 	}
 	ms := float64(time.Since(start).Microseconds()) / 1000.0
 	diagLog("%d\twrite_ok\t%d\t%d\t%.3f\t\t%d\t%#x\t%d", seq, written, len(p)%512, ms, ch, flags, plen)
+	debugBulk("tx", ch, flags, written, time.Since(start))
 	return written, nil
 }
 
@@ -215,6 +216,7 @@ func (e *Endpoints) Read(p []byte) (int, error) {
 			ch, flags, plen := peekAA(buf[:n])
 			ms := float64(time.Since(start).Microseconds()) / 1000.0
 			diagLog("%d\tread_ok\t%d\t%d\t%.3f\t\t%d\t%#x\t%d", seq, n, n%512, ms, ch, flags, plen)
+			debugBulk("rx", ch, flags, n, time.Since(start))
 			if first {
 				head := n
 				if head > 16 {
@@ -351,6 +353,7 @@ func (e *Endpoints) pumpEp0() {
 				sinceEn = "+" + time.Since(lastEnable).Round(time.Millisecond).String()
 			}
 			log.Printf("ffs ep0 event: %s (enable %s hu_bytes=%v)", name, sinceEn, e.active.Load())
+			debugEp0(name, buf[off:off+8])
 			switch typ {
 			case ffsEventEnable:
 				lastEnable = time.Now()

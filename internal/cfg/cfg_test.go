@@ -21,10 +21,13 @@ func TestDefaultMatchesDocumentedZeros(t *testing.T) {
 	if c.USB.MediaGapMs != 0 || c.USB.PCMDump != "" || c.USB.FFSDiag != "" {
 		t.Fatalf("usb %+v", c.USB)
 	}
+	if c.Daemon.Debug {
+		t.Fatal("debug defaults on")
+	}
 	if c.Gadget.Path != "/sys/kernel/config/usb_gadget/aa" || c.Gadget.Bin != "/usr/share/cargadgetd/bin/cargadgetd-gadget" {
 		t.Fatalf("gadget %+v", c.Gadget)
 	}
-	if c.Apps.Strict || c.Apps.UnhandledLog != "" {
+	if c.Apps.Strict {
 		t.Fatalf("apps %+v", c.Apps)
 	}
 	if c.Shell.ID != "basic" || c.Shell.DropFrames != 20 {
@@ -35,6 +38,42 @@ func TestDefaultMatchesDocumentedZeros(t *testing.T) {
 	}
 	if !c.Music.Loopback || c.Music.Sink != "sink.null" {
 		t.Fatalf("music %+v", c.Music)
+	}
+}
+
+func TestDebugMerge(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "debug.yaml")
+	if err := os.WriteFile(p, []byte("daemon:\n  debug: true\napps:\n  unhandled_log: /tmp/old.log\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := Default()
+	if err := applyFile(c, p); err != nil {
+		t.Fatal(err)
+	}
+	if !c.Daemon.Debug {
+		t.Fatal("debug: true must apply")
+	}
+	off := filepath.Join(dir, "off.yaml")
+	if err := os.WriteFile(off, []byte("daemon:\n  debug: false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyFile(c, off); err != nil {
+		t.Fatal(err)
+	}
+	if c.Daemon.Debug {
+		t.Fatal("debug: false must apply")
+	}
+	omit := filepath.Join(dir, "omit.yaml")
+	if err := os.WriteFile(omit, []byte("daemon:\n  listen: tcp://127.0.0.1:1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c.Daemon.Debug = true
+	if err := applyFile(c, omit); err != nil {
+		t.Fatal(err)
+	}
+	if !c.Daemon.Debug {
+		t.Fatal("omitted debug must keep the loaded value")
 	}
 }
 

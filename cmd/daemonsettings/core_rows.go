@@ -31,6 +31,7 @@ type coreSpec struct {
 }
 
 var coreSpecs = []coreSpec{
+	{label: "Debug logging", kind: settingBool, get: boolBit(func(s coreState) bool { return s.debug }), set: saveBit(saveDebug)},
 	{label: "Shell", kind: settingString, get: func(s coreState) string { return s.shellID }, set: saveShell},
 	{label: "Shell drop frames", kind: settingInt, get: func(s coreState) string { return strconv.Itoa(s.dropFrames) }, set: saveInt(0, 1000, "shell", "drop_frames")},
 	{label: "Audio enabled", kind: settingBool, get: boolBit(func(s coreState) bool { return s.audio }), set: saveBit(saveAudio)},
@@ -57,7 +58,6 @@ var coreSpecs = []coreSpec{
 	{label: "USB pcm dump", kind: settingString, get: func(s coreState) string { return s.pcm }, set: saveQuoted("usb", "pcm_dump")},
 	{label: "USB ffs diag", kind: settingString, get: func(s coreState) string { return s.ffs }, set: saveQuoted("usb", "ffs_diag")},
 	{label: "Strict protocol", kind: settingBool, get: boolBit(func(s coreState) bool { return s.strict }), set: saveBit(saveStrict)},
-	{label: "Unhandled log", kind: settingString, get: func(s coreState) string { return s.unhandled }, set: saveQuoted("apps", "unhandled_log")},
 	{label: "Loopback", kind: settingBool, get: boolBit(func(s coreState) bool { return s.loopback }), set: saveBit(saveLoopback)},
 	{label: "Music sink", kind: settingString, get: func(s coreState) string { return s.sink }, set: saveSink},
 	{label: "Music player", kind: settingString, get: func(s coreState) string { return s.player }, set: saveQuoted("music", "player")},
@@ -76,6 +76,8 @@ var coreSpecs = []coreSpec{
 }
 
 func saveFirstRun(on bool) error { return patchBool("daemon", "first_run", on) }
+
+func saveDebug(on bool) error { return patchBool("daemon", "debug", on) }
 
 func boolBit(get func(coreState) bool) func(coreState) string {
 	return func(s coreState) string {

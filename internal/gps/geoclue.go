@@ -120,12 +120,9 @@ func (s *geoclueSource) poll() {
 		return
 	}
 	var notes []SatNote
-	var sats string
 	if got, ok := s.readSatFix(); ok {
 		notes = s.notesFor(got, time.Now())
-		sats = formatSats(got)
 	}
-	vel := s.readVel()
 	s.mu.Lock()
 	if gnssFix(p) {
 		s.noteSpeed(p)
@@ -140,7 +137,7 @@ func (s *geoclueSource) poll() {
 		Course:    s.course,
 	}
 	s.mu.Unlock()
-	s.logExtra(p, fix, sats, vel)
+	// s.logExtra(p, fix, sats, vel) // let's not log people home locations
 	s.set(fix)
 }
 

@@ -5,8 +5,7 @@ import "sort"
 // huInput is a named GAL key dispatched to plugins as
 //
 //	void cargadgetd_app_<id>_huinput_<Name>(int pressed); // 1 down, 0 up
-//
-// Unknown scan codes stay in apps.unhandled_log.
+
 var huInputs = []struct {
 	Code int
 	Name string

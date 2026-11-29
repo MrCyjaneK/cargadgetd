@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/cargadgetd/cargadgetd/internal/cfg"
+	"github.com/cargadgetd/cargadgetd/internal/debuglog"
 	"github.com/cargadgetd/cargadgetd/internal/frame"
 	aassl "github.com/cargadgetd/cargadgetd/internal/ssl"
 )
@@ -182,6 +183,9 @@ type MD struct {
 
 	protoMaj uint16
 	protoMin uint16
+
+	dbg         debuglog.Table
+	rxUnhandled bool
 }
 
 type outMsg struct {
@@ -322,6 +326,8 @@ func (m *MD) writeOut(msg outMsg) {
 			w = m.preemptW()
 		}
 	}
+	m.debugOutbound(msg)
+	m.debugUSBPayload("tx", msg.channel, msg.flags, msg.payload, msg.flags&frame.FlagEncrypted != 0)
 	var err error
 	writeOnce := func() error {
 		if msg.flags&frame.FlagEncrypted != 0 {
@@ -343,6 +349,7 @@ func (m *MD) writeOut(msg outMsg) {
 	if f, ok := m.rw.(interface{ Flush() error }); ok {
 		_ = f.Flush()
 	}
+	m.debugCryptoFail("encrypt", msg.channel, msg.flags, len(msg.payload), msg.payload, err)
 	m.logTX(msg.channel, msg.flags, len(msg.payload))
 	if msg.channel == 0 && len(msg.payload) >= 2 {
 		mt := binary.BigEndian.Uint16(msg.payload[:2])
@@ -442,7 +449,10 @@ func (m *MD) writeMedia(msg outMsg) {
 			m.serviceAudioOne()
 		}
 	}
+	m.debugOutbound(msg)
+	m.debugUSBPayload("tx", msg.channel, msg.flags, msg.payload, true)
 	err := frame.WriteEncryptedYield(w, msg.channel, msg.flags, msg.payload, m.ssl.Encrypt, between, chunk)
+	m.debugCryptoFail("encrypt", msg.channel, msg.flags, len(msg.payload), msg.payload, err)
 	if err != nil && !m.usbBulk {
 		m.log.Printf("tx error: %v", err)
 		m.logTX(msg.channel, msg.flags, len(msg.payload))
@@ -673,11 +683,13 @@ func (m *MD) reader() error {
 		if flags&frame.FlagEncrypted != 0 {
 			plain, err := m.ssl.Decrypt(payload)
 			if err != nil {
+				m.debugCryptoFail("decrypt", f.Channel, flags, len(payload), payload, err)
 				return fmt.Errorf("decrypt: %w (ch=%d flags=%#x len=%d head=%x)",
 					err, f.Channel, flags, len(payload), headHex(payload, 32))
 			}
 			payload = plain
 		}
+		m.debugUSBPayload("rx", f.Channel, flags, payload, flags&frame.FlagEncrypted != 0)
 
 		// Reassemble plaintext fragments.
 		ft := flags & frame.FlagBulk
@@ -723,6 +735,8 @@ func (m *MD) handle(channel uint8, flags uint8, payload []byte) error {
 	}
 	msgType := binary.BigEndian.Uint16(payload[:2])
 	body := payload[2:]
+	m.rxUnhandled = false
+	defer m.debugInbound(channel, flags, msgType, body)
 
 	if channel != 0 {
 		return m.handleChannel(channel, flags, msgType, body, payload)
@@ -1836,6 +1850,7 @@ func criticalUIFocusName(v int) string {
 }
 
 func (m *MD) unhandled(scope string, channel uint8, msgType uint16, body []byte) error {
+	m.rxUnhandled = true
 	m.log.Printf("UNHANDLED %s ch=%d msg=0x%04x len=%d body=%x", scope, channel, msgType, len(body), body)
 	m.capturef("UNHANDLED", "%s ch=%d msg=0x%04x len=%d body=%x", scope, channel, msgType, len(body), body)
 	if cfg.Get().Apps.Strict {
@@ -2142,7 +2157,11 @@ func (m *MD) SendH264Reserved(tsMicros uint64, annexB []byte) error {
 			m.videoUnackedSince.Store(time.Now().UnixNano())
 		}
 		n := m.videoTxN.Add(1)
-		m.log.Printf("video_tx #%d au=%dB", n, len(annexB))
+		if debugOn() {
+			m.debugVideoTX(annexB)
+		} else {
+			m.log.Printf("video_tx #%d au=%dB", n, len(annexB))
+		}
 	}
 	return err
 }

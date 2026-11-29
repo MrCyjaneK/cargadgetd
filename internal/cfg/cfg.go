@@ -10,7 +10,7 @@ import (
 )
 
 // Config is the process-wide cargadgetd settings. Empty strings are only
-// used for optional/disabled fields (pcm dump, ffs diag, unhandled GAL log).
+// used for optional/disabled fields (pcm dump, ffs diag).
 type Config struct {
 	Daemon Daemon
 	Video  Video
@@ -38,6 +38,9 @@ type Daemon struct {
 	Listen    string
 	Control   string
 	Certs     string
+	// Debug logs GAL traffic, USB transfers, and the old unhandled capture
+	// into the daemon log. Off leaves the existing log lines alone.
+	Debug bool
 }
 
 type Video struct {
@@ -84,9 +87,6 @@ type Gadget struct {
 type Apps struct {
 	// Strict makes UNHANDLED protocol messages fatal.
 	Strict bool
-	// UnhandledLog is a file for HU→MD events we do not fully parse/route
-	// (UNHANDLED, sensor, input). Empty disables.
-	UnhandledLog string
 }
 
 type Music struct {
