@@ -20,21 +20,34 @@ func TestNormalizeGPS(t *testing.T) {
 	}
 }
 
-func TestParseHybrisSample(t *testing.T) {
-	pos := `(7, 1793143466, 50.247704999999996, 19.040343333333333, 324.80000000000001, (6, 17.399999618530273, 24.299999237060547))`
-	p, ok := parsePosition(pos)
-	if !ok || math.Abs(p.lat-50.247705) > 1e-5 || math.Abs(p.lon-19.040343) > 1e-5 {
+func TestPositionFromSample(t *testing.T) {
+	p, ok := positionFrom(7, 1793143466, 10.123456789, -20.987654321, 100, geoAcc{Level: 6, Horiz: 17.4, Vert: 24.3})
+	if !ok || math.Abs(p.lat-10.123456789) > 1e-5 || math.Abs(p.lon-(-20.987654321)) > 1e-5 {
 		t.Fatalf("%+v %v", p, ok)
 	}
-	if !p.hasAlt || math.Abs(p.alt-324.8) > 0.1 || math.Abs(p.accH-17.4) > 0.1 {
+	if !p.hasAlt || math.Abs(p.alt-100) > 0.1 || math.Abs(p.accH-17.4) > 0.1 {
 		t.Fatalf("%+v", p)
 	}
 	if p.at.Unix() != 1793143466 {
 		t.Fatal(p.at)
 	}
 
-	sats := `(2142102767, 12, 46, [27, 10, 23, 32, 18, 15, 84, 326, 307, 234, 214, 206], [(27, 78, 189, 24), (10, 73, 116, 32), (84, 28, 83, 39), (326, 37, 67, 34), (307, 21, 70, 33), (234, 53, 104, 34), (214, 47, 125, 29), (206, 22, 38, 29), (8, 38, 90, 0)])`
-	got := formatSats(parseSatellites(sats))
+	// A network fix has no altitude. That used to fail the text parser.
+	net, ok := positionFrom(3, 1796023804, 10.5, -20.25, math.NaN(), geoAcc{Level: 4, Horiz: 75, Vert: math.NaN()})
+	if !ok || net.hasAlt || math.Abs(net.accH-75) > 0.1 || net.accLevel != 4 {
+		t.Fatalf("%+v %v", net, ok)
+	}
+	if _, ok := positionFrom(0, 0, math.NaN(), math.NaN(), math.NaN(), geoAcc{Level: 6, Horiz: math.NaN()}); ok {
+		t.Fatal("empty chip")
+	}
+
+	got := formatSats(satellitesFrom(12, 46,
+		[]int32{27, 10, 23, 32, 18, 15, 84, 326, 307, 234, 214, 206},
+		[]satInfo{
+			{27, 78, 189, 24}, {10, 73, 116, 32}, {84, 28, 83, 39},
+			{326, 37, 67, 34}, {307, 21, 70, 33}, {234, 53, 104, 34},
+			{214, 47, 125, 29}, {206, 22, 38, 29}, {8, 38, 90, 0},
+		}))
 	for _, name := range []string{"G27(el78 az189 snr24)", "R20(el28 az83 snr39)", "E26(el37 az67 snr34)", "E7(el21 az70 snr33)", "C34(el53 az104 snr34)", "C6(el22 az38 snr29)"} {
 		if !strings.Contains(got, name) {
 			t.Fatalf("missing %s in %s", name, got)
@@ -46,40 +59,41 @@ func TestParseHybrisSample(t *testing.T) {
 	if !strings.HasPrefix(got, "sats 12/46 ") {
 		t.Fatal(got)
 	}
+}
 
-	fields, speed, dir, vok := parseVelocity(`(3, 1793143466, 0.0, 0.0, -nan)`)
-	if !vok || fields != 3 || speed != 0 || dir != 0 {
-		t.Fatalf("vel %v %v %v %v", fields, speed, dir, vok)
-	}
-	if formatVelocity(fields, speed, dir, vok) != "vel 0.0 m/s dir 0" {
-		t.Fatal(formatVelocity(fields, speed, dir, vok))
-	}
+type stubCall struct {
+	fn func(dest, path, method string, out ...any) error
+}
+
+func (s stubCall) Call(dest, path, method string, out ...any) error {
+	return s.fn(dest, path, method, out...)
+}
+
+func putPos(out []any, fields, ts int32, lat, lon, alt float64, acc geoAcc) {
+	*out[0].(*int32) = fields
+	*out[1].(*int32) = ts
+	*out[2].(*float64) = lat
+	*out[3].(*float64) = lon
+	*out[4].(*float64) = alt
+	*out[5].(*geoAcc) = acc
 }
 
 func TestSpeedFromDelta(t *testing.T) {
-	prev := runGdbus
-	t.Cleanup(func() { runGdbus = prev })
 	n := 0
-	runGdbus = func(args ...string) (string, error) {
-		joined := strings.Join(args, " ")
-		switch {
-		case strings.Contains(joined, "GetPosition"):
-			n++
-			if n == 1 {
-				return `(7, 1000, 50.0, 19.0, 10.0, (6, 5.0, 8.0))`, nil
-			}
-			// 0.0001° north is about 11.1 m, so one second is ~40 km/h.
-			return `(7, 1001, 50.0001, 19.0, 10.0, (6, 5.0, 8.0))`, nil
-		case strings.Contains(joined, "GetLastSatellite"):
-			return `(1000, 1, 1, [27], [(27, 40, 10, 30)])`, nil
-		case strings.Contains(joined, "GetVelocity"):
-			return `(1, 1000, 1.5, 0.0, -nan)`, nil
-		default:
-			t.Fatalf("unexpected %s", joined)
-			return "", nil
+	s := &geoclueSource{calls: stubCall{fn: func(dest, path, method string, out ...any) error {
+		if !strings.Contains(method, "GetPosition") {
+			return fmtError("no sats")
 		}
-	}
-	s := &geoclueSource{}
+		n++
+		acc := geoAcc{Level: 6, Horiz: 5, Vert: 8}
+		if n == 1 {
+			putPos(out, 7, 1000, 50, 19, 10, acc)
+			return nil
+		}
+		// 0.0001° north is about 11.1 m, so one second is ~40 km/h.
+		putPos(out, 7, 1001, 50.0001, 19, 10, acc)
+		return nil
+	}}}
 	s.poll()
 	first := s.Snapshot()
 	if first.HasSpeed || first.HasCourse || !first.HasPos {
@@ -105,12 +119,12 @@ func TestSpeedFromDelta(t *testing.T) {
 	// Same second fix repeated: the stub stays on the second point, so the
 	// third call is n==3 which still returns the 1001 point. dt is 0.
 	// Force a no-fix and check the card drops.
-	runGdbus = func(args ...string) (string, error) {
-		if strings.Contains(strings.Join(args, " "), "GetPosition") {
-			return `(0, 0, 0.0, 0.0, 0.0, (0, 0.0, 0.0))`, nil
+	s.calls = stubCall{fn: func(dest, path, method string, out ...any) error {
+		if strings.Contains(method, "GetPosition") {
+			putPos(out, 0, 0, 0, 0, 0, geoAcc{})
 		}
-		return `()`, nil
-	}
+		return nil
+	}}
 	s.poll()
 	lost := s.Snapshot()
 	if lost.HasSpeed || lost.HasPos || lost.HasCourse || lost.Err == "" {

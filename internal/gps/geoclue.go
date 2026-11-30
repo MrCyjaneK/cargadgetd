@@ -1,20 +1,13 @@
 package gps
 
 import (
-	"bytes"
-	"context"
 	"fmt"
 	"log"
 	"math"
-	"os/exec"
-	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/cargadgetd/cargadgetd/internal/sessionbus"
 )
 
 // Hybris is the GPS chip (position, satellites, velocity). Mlsdb is the
@@ -40,14 +33,10 @@ const (
 	fieldLat = 1
 	fieldLon = 2
 	fieldAlt = 4
-	velSpeed = 1
-	velDir   = 2
 
 	// A fix tighter than this is GNSS. Coarser fixes are network or cell.
 	gnssAccM = 80.0
 )
-
-var runGdbus = gdbus
 
 type point struct {
 	at        time.Time
@@ -73,6 +62,7 @@ type geoclueSource struct {
 	satReady  bool
 	quiet     map[quietKey]time.Time
 	hold      refHold
+	calls     caller
 	net       bool
 
 	held bool
@@ -153,6 +143,9 @@ func (s *geoclueSource) lose() {
 func (s *geoclueSource) start() {
 	h := dialHold()
 	s.hold = h
+	if c, ok := h.(caller); ok {
+		s.calls = c
+	}
 	if err := h.Hold(hybrisDest, hybrisPath); err != nil {
 		log.Printf("gps: hold hybris: %v", err)
 	} else {
@@ -170,15 +163,9 @@ func (s *geoclueSource) start() {
 func (s *geoclueSource) readPosition() (point, bool) {
 	var net, chip point
 	if s.net {
-		out, err := dbusCall(mlsDest, mlsPath, "org.freedesktop.Geoclue.Position.GetPosition")
-		if err == nil {
-			net, _ = parsePosition(out)
-		}
+		net, _ = s.getPosition(mlsDest, mlsPath)
 	}
-	out, err := callHybris("org.freedesktop.Geoclue.Position.GetPosition")
-	if err == nil {
-		chip, _ = parsePosition(out)
-	}
+	chip, _ = s.getPosition(hybrisDest, hybrisPath)
 	switch {
 	case chip.ok && gnssFix(chip) && (!net.ok || !gnssFix(net) || chip.accH <= net.accH):
 		return chip, true
@@ -202,11 +189,18 @@ func gnssFix(p point) bool {
 }
 
 func (s *geoclueSource) readSatFix() (satFix, bool) {
-	out, err := callHybris("org.freedesktop.Geoclue.Satellite.GetLastSatellite")
-	if err != nil || strings.TrimSpace(out) == "" {
+	if s.calls == nil {
 		return satFix{}, false
 	}
-	return parseSatellites(out), true
+	var ts, used, visible int32
+	var prns []int32
+	var info []satInfo
+	err := s.calls.Call(hybrisDest, hybrisPath, "org.freedesktop.Geoclue.Satellite.GetLastSatellite",
+		&ts, &used, &visible, &prns, &info)
+	if err != nil {
+		return satFix{}, false
+	}
+	return satellitesFrom(used, visible, prns, info), true
 }
 
 type quietKey struct {
@@ -307,14 +301,6 @@ func flagCode(country string) string {
 	}
 }
 
-func (s *geoclueSource) readVel() string {
-	out, err := callHybris("org.freedesktop.Geoclue.Velocity.GetVelocity")
-	if err != nil {
-		return ""
-	}
-	return formatVelocity(parseVelocity(out))
-}
-
 func (s *geoclueSource) logExtra(p point, fix Fix, sats, vel string) {
 	pos := formatPos(p, fix)
 	if pos != s.logged {
@@ -363,62 +349,73 @@ func (s *geoclueSource) Close() {
 	}
 }
 
-func callHybris(method string) (string, error) {
-	return dbusCall(hybrisDest, hybrisPath, method)
+// geoAcc is the GeoClue accuracy struct: level, horizontal metres, vertical metres.
+// A component the provider does not have arrives as NaN.
+type geoAcc struct {
+	Level int32
+	Horiz float64
+	Vert  float64
 }
 
-func dbusCall(dest, path, method string, extra ...string) (string, error) {
-	args := []string{"call", "--session", "--dest", dest, "--object-path", path, "--method", method}
-	args = append(args, extra...)
-	return runGdbus(args...)
+type satInfo struct {
+	PRN, El, Az, SNR int32
 }
 
-func gdbus(args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), callMax)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "gdbus", args...)
-	cmd.Env = sessionbus.Environ()
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
-	err := cmd.Run()
-	out := buf.String()
-	if ctx.Err() == context.DeadlineExceeded {
-		return out, fmt.Errorf("gdbus timed out")
-	}
-	if err != nil {
-		return out, err
-	}
-	return out, nil
-}
-
-func parsePosition(s string) (point, bool) {
-	s = stripTypes(s)
-	re := regexp.MustCompile(`\(\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*\(\s*(-?\d+)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)`)
-	m := re.FindStringSubmatch(s)
-	if len(m) != 9 {
+func (s *geoclueSource) getPosition(dest, path string) (point, bool) {
+	if s.calls == nil {
 		return point{}, false
 	}
-	fields, _ := strconv.Atoi(m[1])
-	ts, _ := strconv.ParseInt(m[2], 10, 64)
-	lat, _ := strconv.ParseFloat(m[3], 64)
-	lon, _ := strconv.ParseFloat(m[4], 64)
-	alt, _ := strconv.ParseFloat(m[5], 64)
-	level, _ := strconv.Atoi(m[6])
-	accH, _ := strconv.ParseFloat(m[7], 64)
+	var fields, ts int32
+	var lat, lon, alt float64
+	var acc geoAcc
+	err := s.calls.Call(dest, path, "org.freedesktop.Geoclue.Position.GetPosition",
+		&fields, &ts, &lat, &lon, &alt, &acc)
+	if err != nil {
+		return point{}, false
+	}
+	return positionFrom(fields, ts, lat, lon, alt, acc)
+}
+
+func positionFrom(fields, ts int32, lat, lon, alt float64, acc geoAcc) (point, bool) {
 	if fields&fieldLat == 0 || fields&fieldLon == 0 || ts <= 0 {
 		return point{}, false
 	}
+	if math.IsNaN(lat) || math.IsNaN(lon) {
+		return point{}, false
+	}
+	accH := acc.Horiz
+	if math.IsNaN(accH) {
+		accH = 0
+	}
+	hasAlt := fields&fieldAlt != 0 && !math.IsNaN(alt)
+	if !hasAlt {
+		alt = 0
+	}
 	return point{
-		at:       time.Unix(ts, 0),
+		at:       time.Unix(int64(ts), 0),
 		lat:      lat,
 		lon:      lon,
 		alt:      alt,
 		accH:     accH,
-		accLevel: level,
-		hasAlt:   fields&fieldAlt != 0,
+		accLevel: int(acc.Level),
+		hasAlt:   hasAlt,
 		ok:       true,
 	}, true
+}
+
+func satellitesFrom(used, visible int32, prns []int32, info []satInfo) satFix {
+	on := map[int]bool{}
+	for _, n := range prns {
+		on[int(n)] = true
+	}
+	out := satFix{used: int(used), visible: int(visible)}
+	for _, b := range info {
+		out.birds = append(out.birds, bird{
+			prn: int(b.PRN), el: int(b.El), az: int(b.Az), snr: int(b.SNR),
+			used: on[int(b.PRN)],
+		})
+	}
+	return out
 }
 
 type satFix struct {
@@ -429,35 +426,6 @@ type satFix struct {
 type bird struct {
 	prn, el, az, snr int
 	used             bool
-}
-
-func parseSatellites(s string) satFix {
-	s = stripTypes(s)
-	var out satFix
-	head := regexp.MustCompile(`\(\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)`).FindStringSubmatch(s)
-	if len(head) == 4 {
-		out.used, _ = strconv.Atoi(head[2])
-		out.visible, _ = strconv.Atoi(head[3])
-	}
-	used := map[int]bool{}
-	if i := strings.IndexByte(s, '['); i >= 0 {
-		if j := strings.IndexByte(s[i:], ']'); j >= 0 {
-			for _, part := range strings.Split(s[i+1:i+j], ",") {
-				n, err := strconv.Atoi(strings.TrimSpace(part))
-				if err == nil {
-					used[n] = true
-				}
-			}
-		}
-	}
-	for _, m := range regexp.MustCompile(`\(\s*(\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*\)`).FindAllStringSubmatch(s, -1) {
-		prn, _ := strconv.Atoi(m[1])
-		el, _ := strconv.Atoi(m[2])
-		az, _ := strconv.Atoi(m[3])
-		snr, _ := strconv.Atoi(m[4])
-		out.birds = append(out.birds, bird{prn: prn, el: el, az: az, snr: snr, used: used[prn]})
-	}
-	return out
 }
 
 func formatSats(f satFix) string {
@@ -498,31 +466,6 @@ func satMeta(prn int) (name, network, country string) {
 func satName(prn int) string {
 	name, _, _ := satMeta(prn)
 	return name
-}
-
-func parseVelocity(s string) (fields int, speed, dir float64, ok bool) {
-	s = stripTypes(s)
-	m := regexp.MustCompile(`\(\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*([^\s,]+)\s*,\s*([^\s,]+)\s*,\s*([^\s,\)]+)`).FindStringSubmatch(s)
-	if len(m) != 6 {
-		return 0, 0, 0, false
-	}
-	fields, _ = strconv.Atoi(m[1])
-	speed, err1 := strconv.ParseFloat(m[3], 64)
-	dir, err2 := strconv.ParseFloat(m[4], 64)
-	if err1 != nil || err2 != nil || fields&velSpeed == 0 {
-		return fields, 0, 0, false
-	}
-	return fields, speed, dir, true
-}
-
-func formatVelocity(fields int, speed, dir float64, ok bool) string {
-	if !ok {
-		return ""
-	}
-	if fields&velDir == 0 {
-		return fmt.Sprintf("vel %.1f m/s", speed)
-	}
-	return fmt.Sprintf("vel %.1f m/s dir %.0f", speed, dir)
 }
 
 func formatPos(p point, fix Fix) string {
@@ -650,10 +593,4 @@ func haversine(lat1, lon1, lat2, lon2 float64) float64 {
 	dλ := r(lon2 - lon1)
 	h := math.Sin(dφ/2)*math.Sin(dφ/2) + math.Cos(φ1)*math.Cos(φ2)*math.Sin(dλ/2)*math.Sin(dλ/2)
 	return 2 * earth * math.Asin(math.Min(1, math.Sqrt(h)))
-}
-
-var typeWord = regexp.MustCompile(`\b(?:int32|int64|uint32|uint64|double|boolean)\s+`)
-
-func stripTypes(s string) string {
-	return typeWord.ReplaceAllString(s, "")
 }
