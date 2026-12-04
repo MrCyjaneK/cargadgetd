@@ -1,0 +1,373 @@
+// Android Auto payloads this process sends and receives.
+// Field numbers are the protocol's. Zero values that must appear on the
+// wire are optional so they can be set explicitly.
+syntax = "proto2";
+
+package gal;
+
+option go_package = "github.com/cargadgetd/cargadgetd/internal/aapb";
+
+message ServiceDiscoveryRequest {
+  optional string head_unit_label = 4;
+  optional string phone_make_and_model = 5;
+}
+
+message ServiceDiscoveryResponse {
+  repeated Service services = 1;
+}
+
+message Service {
+  optional int32 id = 1;
+  optional SensorSourceService sensor_source = 2;
+  optional MediaSinkService media_sink = 3;
+  optional InputSourceService input_source = 4;
+  optional MediaSourceService media_source = 5;
+  optional BluetoothService bluetooth = 6;
+  optional Empty radio = 7;
+  optional Empty navigation_status = 8;
+  optional Empty media_playback = 9;
+  optional Empty phone_status = 10;
+  optional Empty media_browser = 11;
+  optional Empty vendor_extension = 12;
+  optional Empty notification = 13;
+  optional Empty wifi_projection = 14;
+  optional Empty car_control = 15;
+  optional Empty car_local_media = 16;
+  optional Empty buffered_media = 17;
+  optional Empty car_intent = 18;
+}
+
+// RawService keeps each service body so a head unit that does not match
+// the typed message can still be inspected.
+message RawService {
+  optional int32 id = 1;
+  optional bytes sensor_source = 2;
+  optional bytes media_sink = 3;
+  optional bytes input_source = 4;
+  optional bytes media_source = 5;
+  optional bytes bluetooth = 6;
+  optional bytes radio = 7;
+  optional bytes navigation_status = 8;
+  optional bytes media_playback = 9;
+  optional bytes phone_status = 10;
+  optional bytes media_browser = 11;
+  optional bytes vendor_extension = 12;
+  optional bytes notification = 13;
+  optional bytes wifi_projection = 14;
+  optional bytes car_control = 15;
+  optional bytes car_local_media = 16;
+  optional bytes buffered_media = 17;
+  optional bytes car_intent = 18;
+}
+
+message RawDiscovery {
+  repeated RawService services = 1;
+}
+
+message Empty {}
+
+message BluetoothService {
+  optional string car_address = 1;
+  repeated int32 supported_pairing_methods = 2 [packed = true];
+}
+
+message MediaSinkService {
+  optional int32 codec_type = 1;
+  optional int32 audio_stream_type = 2;
+  repeated AudioConfiguration audio_configurations = 3;
+  repeated VideoConfiguration video_configurations = 4;
+  optional uint32 display_id = 6;
+  optional int32 display_type = 7;
+}
+
+message MediaSourceService {
+  optional int32 codec_type = 1;
+  optional AudioConfiguration audio_configuration = 2;
+}
+
+message AudioConfiguration {
+  optional uint32 sampling_rate_hz = 1;
+  optional uint32 bits_per_sample = 2;
+  optional uint32 channel_count = 3;
+}
+
+message VideoConfiguration {
+  optional int32 codec_resolution = 1;
+  optional uint32 margin_width = 3;
+  optional uint32 margin_height = 4;
+}
+
+message InputSourceService {
+  repeated int32 supported_keycodes = 1 [packed = true];
+  repeated Touchscreen touchscreens = 2;
+  optional uint32 display_id = 5;
+}
+
+message InputSourceLegacy {
+  repeated TouchscreenLegacy touchscreens = 2;
+}
+
+message Touchscreen {
+  optional int32 width = 1;
+  optional int32 height = 2;
+  optional int32 type = 3;
+}
+
+message TouchscreenLegacy {
+  optional Touchscreen config = 1;
+}
+
+// SensorType numbers are the GAL sensor service. Zero is unused; proto2
+// requires an enum value there.
+enum SensorType {
+  SENSOR_NONE = 0;
+  SENSOR_LOCATION = 1;
+  SENSOR_COMPASS = 2;
+  SENSOR_CAR_SPEED = 3;
+  SENSOR_RPM = 4;
+  SENSOR_ODOMETER = 5;
+  SENSOR_FUEL_LEVEL = 6;
+  SENSOR_PARKING_BRAKE = 7;
+  SENSOR_GEAR = 8;
+  SENSOR_DIAGNOSTICS = 9;
+  SENSOR_NIGHT_DATA = 10;
+  SENSOR_ENVIRONMENT = 11;
+  SENSOR_HVAC = 12;
+  SENSOR_DRIVING_STATUS = 13;
+  SENSOR_DEAD_RECKONING = 14;
+  SENSOR_PASSENGER = 15;
+  SENSOR_DOOR = 16;
+  SENSOR_LIGHT = 17;
+  SENSOR_TIRE = 18;
+  SENSOR_ACCEL = 19;
+  SENSOR_GYRO = 20;
+  SENSOR_GPS = 21;
+}
+
+message SensorSourceService {
+  repeated SupportedSensor supported_sensors = 1;
+}
+
+message SupportedSensor {
+  optional SensorType sensor_type = 1;
+}
+
+message SensorTypeList {
+  repeated SensorType sensor_types = 1;
+}
+
+message SensorRequest {
+  optional SensorType sensor_type = 1;
+}
+
+message SensorBatch {
+  repeated SensorValue locations = 1;
+  repeated SensorValue compass_orientations = 2;
+  repeated SensorValue speeds = 3;
+  repeated SensorValue engine_rpms = 4;
+  repeated SensorValue odometers = 5;
+  repeated SensorValue fuel_levels = 6;
+  repeated SensorValue parking_brakes = 7;
+  repeated SensorValue gears = 8;
+  repeated SensorValue obd_diagnostic_codes = 9;
+  repeated NightModeData night_mode_data = 10;
+  repeated SensorValue environment_conditions = 11;
+  repeated SensorValue hvac_temperatures = 12;
+  repeated DrivingStatus driving_statuses = 13;
+  repeated SensorValue dead_reckonings = 14;
+  repeated SensorValue passenger_presences = 15;
+  repeated SensorValue door_states = 16;
+  repeated SensorValue light_states = 17;
+  repeated SensorValue tire_pressures = 18;
+  repeated SensorValue accelerations = 19;
+  repeated SensorValue rotation_rates = 20;
+  repeated SensorValue gps_satellites = 21;
+}
+
+message SensorValue {
+  optional int32 value = 1;
+}
+
+message NightModeData {
+  optional bool night_mode = 1;
+}
+
+message DrivingStatus {
+  optional int32 restrictions = 1;
+}
+
+message InputReport {
+  optional uint64 timestamp_us = 1;
+  optional TouchEvent touchscreen_event = 3;
+  optional KeyEventBatch key_event_batch = 4;
+  // Some head units put the key batch in field 5.
+  optional KeyEventBatch legacy_key_event_batch = 5;
+  optional RelativeEventBatch relative_event_batch = 6;
+}
+
+message TouchEvent {
+  repeated TouchPointer pointers = 1;
+  optional int32 action = 3;
+}
+
+message TouchPointer {
+  optional uint32 x = 1;
+  optional uint32 y = 2;
+  optional uint32 pointer_id = 3;
+}
+
+message KeyEventBatch {
+  repeated KeyEvent key_events = 1;
+}
+
+message KeyEvent {
+  optional uint32 keycode = 1;
+  // down is an int so a value above 1 can be rejected. A missing field
+  // means the key is pressed.
+  optional int32 down = 2;
+  optional uint32 meta_state = 3;
+  optional bool long_press = 4;
+}
+
+message RelativeEventBatch {
+  repeated RelativeEvent relative_events = 1;
+}
+
+message RelativeEvent {
+  optional uint32 keycode = 1;
+  optional int32 delta = 2;
+}
+
+message ByeByeRequest {
+  optional int32 reason = 1;
+}
+
+message VideoFocusIndication {
+  optional int32 mode = 1;
+}
+
+message VideoFocusRequest {
+  optional int32 mode = 2;
+  optional int32 reason = 3;
+}
+
+message NavigationFocusResponse {
+  optional int32 focus_type = 1;
+}
+
+message SensorStatus {
+  optional int32 status = 1;
+}
+
+message BatteryStatus {
+  optional int32 level = 1;
+  optional int32 seconds_remaining = 2;
+  optional bool low_power = 3;
+}
+
+message CallAvailability {
+  optional int32 available = 1;
+}
+
+message CriticalUI {
+  optional int32 focus = 1;
+}
+
+message AudioFocusNotification {
+  optional int32 focus_state = 1;
+}
+
+message MediaPlaybackMetadata {
+  optional string title = 1;
+  optional string artist = 2;
+  optional string album = 3;
+  optional bytes album_art = 4;
+  optional uint32 duration_seconds = 6;
+}
+
+message MediaPlaybackStatus {
+  optional int32 state = 1;
+  optional string media_app_name = 2;
+  optional uint32 playback_position_seconds = 3;
+}
+
+message InstrumentClusterInput {
+  optional int32 action = 1;
+}
+
+message KeyBindingRequest {
+  repeated int32 keycodes = 1 [packed = true];
+}
+
+message KeyBindingResponse {
+  optional int32 status = 1;
+}
+
+message ChannelOpenRequest {
+  optional sint32 priority = 1;
+  optional int32 service_id = 2;
+}
+
+message ChannelOpenResponse {
+  optional int32 status = 1;
+}
+
+message MediaSetupRequest {
+  optional int32 codec_type = 1;
+}
+
+message MediaSetupResponse {
+  optional int32 status = 1;
+}
+
+message MediaStartNotification {
+  optional int32 session_id = 1;
+  optional uint32 configuration_index = 2;
+}
+
+message MediaAckNotification {
+  optional int32 session_id = 1;
+}
+
+message AudioFocusRequest {
+  optional int32 request_type = 1;
+}
+
+message AuthComplete {
+  optional int32 status = 1;
+}
+
+message WifiInfoResponse {
+  optional string ssid = 1;
+  optional string password = 2;
+  optional string bssid = 3;
+  optional int32 security_mode = 4;
+}
+
+message WifiStartRequest {
+  optional string ip_address = 1;
+  optional int32 port = 2;
+}
+
+message WifiStartResponse {
+  optional int32 status = 3;
+}
+
+message WifiVersionRequest {
+  optional int32 major_version = 1;
+  optional int32 minor_version = 2;
+}
+
+message WifiVersionResponse {
+  optional int32 major_version = 1;
+  optional int32 minor_version = 2;
+  optional int32 status = 4;
+}
+
+message WifiPingRequest {
+  optional int64 timestamp_ms = 1;
+}
+
+message WifiConnectStatus {
+  optional int32 status = 1;
+}

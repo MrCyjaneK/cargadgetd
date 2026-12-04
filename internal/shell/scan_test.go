@@ -48,6 +48,9 @@ func TestLoadDoesNotBlockOnOpen(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("opener not started")
 	}
+	if line, on := s.bootLine(); !on || line != "loading hello (1/1)" {
+		t.Fatalf("boot line %q on=%v", line, on)
+	}
 	close(block)
 	if !s.WaitLoad(2 * time.Second) {
 		t.Fatal("WaitLoad timeout")
@@ -91,6 +94,35 @@ func TestLoadMapsSettingsWithoutAttaching(t *testing.T) {
 	}
 	if len(s.apps) != 0 {
 		t.Fatalf("attached %d", len(s.apps))
+	}
+	if line, on := s.bootLine(); !on || line != "loading daemon (1/1)" {
+		t.Fatalf("boot line %q on=%v", line, on)
+	}
+}
+
+func TestListShellIDs(t *testing.T) {
+	if ids := ListShellIDs(filepath.Join(t.TempDir(), "missing")); ids != nil {
+		t.Fatalf("missing dir %v", ids)
+	}
+	dir := t.TempDir()
+	for _, name := range []string{
+		"libcargadgetd_shell_night.so",
+		"libcargadgetd_shell_basic.so",
+		"libcargadgetd_app_hello.so",
+		"libcargadgetd_shell_foo-bar.so",
+		"libcargadgetd_shell_.so",
+		"notes.so",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(dir, "libcargadgetd_shell_dir.so"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ids := ListShellIDs(dir)
+	if len(ids) != 2 || ids[0] != "basic" || ids[1] != "night" {
+		t.Fatalf("ids %v", ids)
 	}
 }
 

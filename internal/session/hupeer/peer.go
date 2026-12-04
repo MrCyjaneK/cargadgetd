@@ -9,10 +9,21 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"google.golang.org/protobuf/proto"
+
+	"github.com/cargadgetd/cargadgetd/internal/aapb"
 	"github.com/cargadgetd/cargadgetd/internal/frame"
 	"github.com/cargadgetd/cargadgetd/internal/session"
 	aassl "github.com/cargadgetd/cargadgetd/internal/ssl"
 )
+
+func mustProto(m proto.Message) []byte {
+	b, err := proto.Marshal(m)
+	if err != nil {
+		return nil
+	}
+	return b
+}
 
 // Peer speaks the HU side of AA over an io.ReadWriter.
 type Peer struct {
@@ -165,9 +176,9 @@ func (p *Peer) Run() error {
 			if done && !sslDone {
 				sslDone = true
 				p.log.Printf("hu: ssl complete")
-				// AuthComplete protobuf status=0 → 08 00
+				status := int32(0)
 				ac := frame.PutU16(nil, session.MsgAuthComplete)
-				ac = append(ac, 0x08, 0x00)
+				ac = append(ac, mustProto(&aapb.AuthComplete{Status: &status})...)
 				if err := p.enqueue(0, frame.FlagBulk, ac); err != nil {
 					return err
 				}
@@ -187,8 +198,9 @@ func (p *Peer) Run() error {
 
 		case session.MsgAudioFocusRequest:
 			p.log.Printf("hu: audio focus request body=%x", body)
+			gain := int32(1)
 			resp := frame.PutU16(nil, session.MsgAudioFocusResponse)
-			resp = append(resp, 0x08, 0x01) // STATE_GAIN
+			resp = append(resp, mustProto(&aapb.AudioFocusNotification{FocusState: &gain})...)
 			if err := p.enqueue(0, frame.FlagBulk|frame.FlagEncrypted, resp); err != nil {
 				return err
 			}
@@ -211,20 +223,23 @@ func (p *Peer) sendSSL(out []byte) error {
 func (p *Peer) onChannel(ch uint8, msgType uint16, body, full []byte) error {
 	switch msgType {
 	case session.MsgChannelOpenRequest:
+		status := int32(0)
 		resp := frame.PutU16(nil, session.MsgChannelOpenResponse)
-		resp = append(resp, 0x08, 0x00) // status=0
+		resp = append(resp, mustProto(&aapb.ChannelOpenResponse{Status: &status})...)
 		return p.enqueue(ch, frame.FlagBulk|frame.FlagEncrypted|frame.FlagSpecific, resp)
 
 	case session.MediaSetupRequest:
+		status := int32(0)
 		resp := frame.PutU16(nil, session.MediaSetupResponse)
-		resp = append(resp, 0x08, 0x00)
+		resp = append(resp, mustProto(&aapb.MediaSetupResponse{Status: &status})...)
 		// Media setup/focus/data: no Specific (matches AACS / DHU).
 		if err := p.enqueue(ch, frame.FlagBulk|frame.FlagEncrypted, resp); err != nil {
 			return err
 		}
 		if ch == session.ChanVideo {
+			projected := int32(1)
 			vf := frame.PutU16(nil, session.VideoFocusInd)
-			vf = append(vf, 0x08, 0x01)
+			vf = append(vf, mustProto(&aapb.VideoFocusIndication{Mode: &projected})...)
 			return p.enqueue(ch, frame.FlagBulk|frame.FlagEncrypted, vf)
 		}
 		return nil
@@ -254,36 +269,27 @@ func (p *Peer) onChannel(ch uint8, msgType uint16, body, full []byte) error {
 
 // SendMediaAck sends a MediaAck on ch (session=0). Used to release an n-ACK stall.
 func (p *Peer) SendMediaAck(ch uint8) error {
+	sessionID := int32(0)
 	ack := frame.PutU16(nil, session.MediaAck)
-	ack = append(ack, 0x08, 0x00)
+	ack = append(ack, mustProto(&aapb.MediaAckNotification{SessionId: &sessionID})...)
 	return p.enqueue(ch, frame.FlagBulk|frame.FlagEncrypted, ack)
 }
 
 // SendTouch injects a Press touch toward the MD.
 func (p *Peer) SendTouch(x, y uint32) error {
-	loc := append(encodeVarintField(1, uint64(x)), encodeVarintField(2, uint64(y))...)
-	loc = append(loc, encodeVarintField(3, 0)...) // pointer id
-	te := encodeKV(1, loc)
-	te = append(te, encodeVarintField(3, 0)...) // action Press
+	action := int32(0)
+	pointer := uint32(0)
 	msg := frame.PutU16(nil, session.InputEvent)
-	msg = append(msg, encodeKV(3, te)...)
+	msg = append(msg, mustProto(&aapb.InputReport{
+		TouchscreenEvent: &aapb.TouchEvent{
+			Pointers: []*aapb.TouchPointer{{X: proto.Uint32(x), Y: proto.Uint32(y), PointerId: &pointer}},
+			Action:   &action,
+		},
+	})...)
 	p.mu.Lock()
 	p.touchesSent++
 	p.mu.Unlock()
 	return p.enqueue(session.ChanInput, frame.FlagBulk|frame.FlagEncrypted|frame.FlagSpecific, msg)
-}
-
-func encodeVarintField(field int, v uint64) []byte {
-	return append([]byte{byte(field << 3)}, encodeVarint(v)...)
-}
-
-func encodeVarint(v uint64) []byte {
-	var b []byte
-	for v >= 0x80 {
-		b = append(b, byte(v)|0x80)
-		v >>= 7
-	}
-	return append(b, byte(v))
 }
 
 func encodeKV(field int, val []byte) []byte {

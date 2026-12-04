@@ -3,6 +3,8 @@ package session
 import (
 	"strings"
 	"testing"
+
+	"github.com/cargadgetd/cargadgetd/internal/aapb"
 )
 
 func TestParseSensorTypesVarint(t *testing.T) {
@@ -20,7 +22,7 @@ func TestParseSensorTypesNested(t *testing.T) {
 	sc := append(s10, s13...)
 	ch := encodeLenKV(2, sc)
 	got := parseSensorTypes(ch)
-	if len(got) != 2 || got[0] != SensorNightData || got[1] != SensorDrivingStatus {
+	if len(got) != 2 || got[0] != int(aapb.SensorType_SENSOR_NIGHT_DATA) || got[1] != int(aapb.SensorType_SENSOR_DRIVING_STATUS) {
 		t.Fatalf("%v", got)
 	}
 }

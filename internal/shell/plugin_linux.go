@@ -68,8 +68,23 @@ func hostFrameMs() int {
 	return int(h.frame_ms)
 }
 
-//export cgGoPlay
-func cgGoPlay(pcm *C.int16_t, nframes, channels, sampleRate C.int) {
+//export cargadgetd_internal_attention
+func cargadgetd_internal_attention(appID *C.char, kind C.int) {
+	dispatchAttention(C.GoString(appID), int(kind))
+}
+
+//export cargadgetd_internal_call_audio
+func cargadgetd_internal_call_audio(active, useCar C.int) {
+	dispatchCallAudio(int(active), int(useCar))
+}
+
+//export cargadgetd_internal_car_audio_ok
+func cargadgetd_internal_car_audio_ok() C.int {
+	return C.int(dispatchCarAudioOK())
+}
+
+//export cargadgetd_internal_play
+func cargadgetd_internal_play(pcm *C.int16_t, nframes, channels, sampleRate C.int) {
 	if pcm == nil || nframes <= 0 || channels < 1 {
 		return
 	}

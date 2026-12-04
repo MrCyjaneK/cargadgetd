@@ -21,12 +21,14 @@ type fileConfig struct {
 }
 
 type fileDaemon struct {
-	Transport *string `yaml:"transport"`
-	Peer      *string `yaml:"peer"`
-	Listen    *string `yaml:"listen"`
-	Control   *string `yaml:"control"`
-	Certs     *string `yaml:"certs"`
-	Debug     *bool   `yaml:"debug"`
+	Transport         *string `yaml:"transport"`
+	Peer              *string `yaml:"peer"`
+	Listen            *string `yaml:"listen"`
+	Control           *string `yaml:"control"`
+	Certs             *string `yaml:"certs"`
+	Debug             *bool   `yaml:"debug"`
+	PhoneMakeAndModel *string `yaml:"phone_make_and_model"`
+	HeadUnitLabel     *string `yaml:"head_unit_label"`
 }
 
 type fileVideo struct {
@@ -75,6 +77,14 @@ type fileMusic struct {
 	Sink     *string `yaml:"sink"`
 }
 
+func identityOr(v, fallback string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return fallback
+	}
+	return v
+}
+
 func applyFile(dst *Config, path string) error {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -108,6 +118,12 @@ func (f fileConfig) merge(dst *Config) {
 		}
 		if d.Debug != nil {
 			dst.Daemon.Debug = *d.Debug
+		}
+		if d.PhoneMakeAndModel != nil {
+			dst.Daemon.PhoneMakeAndModel = identityOr(strings.TrimSpace(*d.PhoneMakeAndModel), "cargadgetd")
+		}
+		if d.HeadUnitLabel != nil {
+			dst.Daemon.HeadUnitLabel = identityOr(strings.TrimSpace(*d.HeadUnitLabel), "linux")
 		}
 	}
 	if f.Video != nil {
@@ -222,12 +238,14 @@ type outConfig struct {
 }
 
 type outDaemon struct {
-	Transport string `yaml:"transport"`
-	Peer      string `yaml:"peer"`
-	Listen    string `yaml:"listen"`
-	Control   string `yaml:"control"`
-	Certs     string `yaml:"certs"`
-	Debug     bool   `yaml:"debug"`
+	Transport         string `yaml:"transport"`
+	Peer              string `yaml:"peer"`
+	Listen            string `yaml:"listen"`
+	Control           string `yaml:"control"`
+	Certs             string `yaml:"certs"`
+	Debug             bool   `yaml:"debug"`
+	PhoneMakeAndModel string `yaml:"phone_make_and_model"`
+	HeadUnitLabel     string `yaml:"head_unit_label"`
 }
 
 type outVideo struct {
@@ -279,12 +297,14 @@ type outMusic struct {
 func encodeYAML(c *Config) ([]byte, error) {
 	doc := outConfig{
 		Daemon: outDaemon{
-			Transport: c.Daemon.Transport,
-			Peer:      c.Daemon.Peer,
-			Listen:    c.Daemon.Listen,
-			Control:   c.Daemon.Control,
-			Certs:     c.Daemon.Certs,
-			Debug:     c.Daemon.Debug,
+			Transport:         c.Daemon.Transport,
+			Peer:              c.Daemon.Peer,
+			Listen:            c.Daemon.Listen,
+			Control:           c.Daemon.Control,
+			Certs:             c.Daemon.Certs,
+			Debug:             c.Daemon.Debug,
+			PhoneMakeAndModel: identityOr(c.Daemon.PhoneMakeAndModel, "cargadgetd"),
+			HeadUnitLabel:     identityOr(c.Daemon.HeadUnitLabel, "linux"),
 		},
 		Video: outVideo{
 			Encoder:     c.Video.Encoder,

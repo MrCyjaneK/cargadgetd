@@ -1,5 +1,11 @@
 package session
 
+import (
+	"google.golang.org/protobuf/proto"
+
+	"github.com/cargadgetd/cargadgetd/internal/aapb"
+)
+
 // Button is a parsed InputEvent key (ButtonsEvent).
 type Button struct {
 	ScanCode int
@@ -15,83 +21,38 @@ func ParseButtons(msg []byte) []Button {
 	if len(msg) >= 2 && msg[0] == 0x80 && msg[1] == 0x01 {
 		body = msg[2:]
 	}
-	var out []Button
-	i := 0
-	for i < len(body) {
-		tag, n := readVarint(body[i:])
-		if n == 0 {
-			break
-		}
-		i += n
-		fn, wt := int(tag>>3), int(tag&7)
-		if wt == 0 {
-			_, n2 := readVarint(body[i:])
-			i += n2
-			continue
-		}
-		if wt != 2 {
-			break
-		}
-		l, n2 := readVarint(body[i:])
-		i += n2
-		if i+int(l) > len(body) {
-			break
-		}
-		sub := body[i : i+int(l)]
-		i += int(l)
-		if fn == 3 {
-			continue
-		}
-		out = append(out, parseButtonsEvent(sub)...)
+	var rep aapb.InputReport
+	if proto.Unmarshal(body, &rep) != nil {
+		return nil
 	}
+	var out []Button
+	out = append(out, buttonsFrom(rep.GetKeyEventBatch())...)
+	out = append(out, buttonsFrom(rep.GetLegacyKeyEventBatch())...)
 	return out
 }
 
-func parseButtonsEvent(b []byte) []Button {
+func buttonsFrom(batch *aapb.KeyEventBatch) []Button {
+	if batch == nil {
+		return nil
+	}
 	var out []Button
-	i := 0
-	for i < len(b) {
-		tag, n := readVarint(b[i:])
-		if n == 0 {
-			break
-		}
-		i += n
-		fn, wt := int(tag>>3), int(tag&7)
-		if wt == 0 {
-			_, n2 := readVarint(b[i:])
-			i += n2
-			continue
-		}
-		if wt != 2 {
-			break
-		}
-		l, n2 := readVarint(b[i:])
-		i += n2
-		if i+int(l) > len(b) {
-			break
-		}
-		sub := b[i : i+int(l)]
-		i += int(l)
-		if fn != 1 {
-			continue
-		}
-		if btn, ok := parseButtonEvent(sub); ok {
+	for _, ev := range batch.GetKeyEvents() {
+		if btn, ok := buttonFrom(ev); ok {
 			out = append(out, btn)
 		}
 	}
 	return out
 }
 
-func parseButtonEvent(b []byte) (Button, bool) {
-	code, ok := protoVarintField(b, 1)
-	if !ok || code == 0 {
+func buttonFrom(ev *aapb.KeyEvent) (Button, bool) {
+	if ev == nil || ev.GetKeycode() == 0 {
 		return Button{}, false
 	}
-	pressed, hasPressed := protoVarintField(b, 2)
-	if hasPressed && pressed > 1 {
+	if ev.Down != nil && *ev.Down > 1 {
 		return Button{}, false
 	}
-	return Button{ScanCode: int(code), Pressed: !hasPressed || pressed != 0}, true
+	pressed := ev.Down == nil || *ev.Down != 0
+	return Button{ScanCode: int(ev.GetKeycode()), Pressed: pressed}, true
 }
 
 // Knob is one detent of a relative input (LIVI RelativeEvent).
@@ -108,35 +69,30 @@ func ParseKnobs(msg []byte) []Knob {
 	if len(msg) >= 2 && msg[0] == 0x80 && msg[1] == 0x01 {
 		body = msg[2:]
 	}
+	var rep aapb.InputReport
+	if proto.Unmarshal(body, &rep) != nil || rep.GetRelativeEventBatch() == nil {
+		return nil
+	}
 	var out []Knob
-	for _, batch := range protoBytesFields(body, 6) {
-		for _, ev := range protoBytesFields(batch, 1) {
-			code, ok := protoVarintField(ev, 1)
-			if !ok || code == 0 {
-				continue
-			}
-			raw, ok := protoVarintField(ev, 2)
-			if !ok {
-				continue
-			}
-			delta := int(int32(raw))
-			if delta == 0 {
-				continue
-			}
-			n := delta
-			if n < 0 {
-				n = -n
-			}
-			if n > 8 {
-				n = 8
-			}
-			step := 1
-			if delta < 0 {
-				step = -1
-			}
-			for i := 0; i < n; i++ {
-				out = append(out, Knob{Code: int(code), Delta: step})
-			}
+	for _, ev := range rep.GetRelativeEventBatch().GetRelativeEvents() {
+		code := int(ev.GetKeycode())
+		if code == 0 || ev.Delta == nil || ev.GetDelta() == 0 {
+			continue
+		}
+		delta := int(ev.GetDelta())
+		n := delta
+		if n < 0 {
+			n = -n
+		}
+		if n > 8 {
+			n = 8
+		}
+		step := 1
+		if delta < 0 {
+			step = -1
+		}
+		for i := 0; i < n; i++ {
+			out = append(out, Knob{Code: code, Delta: step})
 		}
 	}
 	return out

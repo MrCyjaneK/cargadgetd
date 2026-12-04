@@ -17,6 +17,8 @@ type Setup struct {
 	Port              int
 }
 
+var pingEvery = time.Second
+
 // Drive runs one Bluetooth session. join reports when the phone is on the
 // head unit's Wi-Fi. project dials the projection socket after the connect
 // status has been sent. follow dials a replacement socket once one is up.
@@ -48,10 +50,15 @@ func Drive(ctx context.Context, rw io.ReadWriter, join func(func() Setup) error,
 	// linked is set once a projection socket is up. A new start before that
 	// only updates the port; the dial reads it after Wi-Fi connects.
 	var linked bool
+	var ping <-chan time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-ping:
+			if err := writeFrame(rw, idPing, pingBody(time.Now())); err != nil {
+				return err
+			}
 		case err := <-readErr:
 			return err
 		case err := <-joinErr:
@@ -84,6 +91,11 @@ func Drive(ctx context.Context, rw io.ReadWriter, join func(func() Setup) error,
 				if err := writeFrame(rw, idVersionR, versionBody(f.body)); err != nil {
 					return err
 				}
+				if ping == nil {
+					t := time.NewTicker(pingEvery)
+					defer t.Stop()
+					ping = t.C
+				}
 			case idPong:
 			case idStart:
 				ip, port, err := parseStart(f.body)
@@ -91,9 +103,11 @@ func Drive(ctx context.Context, rw io.ReadWriter, join func(func() Setup) error,
 					return err
 				}
 				mu.Lock()
-				moved := linked && setup.Port != 0 && (setup.IP != ip || setup.Port != port)
+				restart := linked && setup.Port != 0
 				if setup.Port != 0 && (setup.IP != ip || setup.Port != port) {
 					log.Printf("wpp: head unit moved to %s:%d", ip, port)
+				} else if restart {
+					log.Printf("wpp: head unit restarted projection at %s:%d", ip, port)
 				}
 				setup.IP, setup.Port = ip, port
 				snap := setup
@@ -107,7 +121,7 @@ func Drive(ctx context.Context, rw io.ReadWriter, join func(func() Setup) error,
 				if err := writeFrame(rw, idStartR, startBody()); err != nil {
 					return err
 				}
-				if moved && follow != nil {
+				if restart && follow != nil {
 					if err := follow(snap); err != nil {
 						log.Printf("wpp: follow %s:%d: %v", snap.IP, snap.Port, err)
 						continue

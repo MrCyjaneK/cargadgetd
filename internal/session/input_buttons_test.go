@@ -16,13 +16,28 @@ func TestHandshakeButtonsAcceptsEverything(t *testing.T) {
 	}
 }
 
-func TestHandshakeButtonsKeepsHUExtras(t *testing.T) {
-	got := handshakeButtons([]int{1, 4, 3, 200})
-	if !containsInt(got, 200) {
-		t.Fatalf("lost HU extra: %v", got)
+func TestHandshakeButtonsUsesHUListOnly(t *testing.T) {
+	got := handshakeButtons([]int{3, 4, 85, 87, 88, 66})
+	for _, c := range []int{3, 4, 66, 85, 87, 88} {
+		if !containsInt(got, c) {
+			t.Fatalf("missing advertised %d in %v", c, got)
+		}
 	}
-	if !containsInt(got, 87) {
-		t.Fatalf("full set still required: %v", got)
+	for _, c := range []int{5, 6, 86, 200} {
+		if containsInt(got, c) {
+			t.Fatalf("bound unadvertised %d in %v", c, got)
+		}
+	}
+}
+
+func TestBindingRejectionIsKeycodeNotBound(t *testing.T) {
+	body := []byte{0x08, 0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01}
+	st, ok := protoVarintField(body, 1)
+	if !ok || int32(st) != -18 {
+		t.Fatalf("status %d ok=%v", int32(st), ok)
+	}
+	if messageStatusName(-18) != "KEYCODE_NOT_BOUND" {
+		t.Fatalf("name %s", messageStatusName(-18))
 	}
 }
 
@@ -58,6 +73,15 @@ func TestHuInputName(t *testing.T) {
 	}
 	if n, ok := HuInputName(126); !ok || n != "play" {
 		t.Fatalf("play %q %v", n, ok)
+	}
+	if n, ok := HuInputName(66); !ok || n != "enter" {
+		t.Fatalf("enter %q %v", n, ok)
+	}
+	if n, ok := HuInputName(5); !ok || n != "call" {
+		t.Fatalf("call %q %v", n, ok)
+	}
+	if n, ok := HuInputName(6); !ok || n != "endcall" {
+		t.Fatalf("endcall %q %v", n, ok)
 	}
 }
 

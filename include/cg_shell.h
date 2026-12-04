@@ -18,8 +18,7 @@ extern "C" {
  *       cargadgetd_app_ctrl_fn pause, cargadgetd_app_ctrl_fn resume);
  *   void cargadgetd_shell_<id>_notif(const char *title, const char *body,
  *       const uint8_t *icon, int icon_w, int icon_h, int icon_stride);
- *   void cargadgetd_shell_<id>_draw(uint32_t *rgba, int w, int h, int stride,
- *       int64_t now_unix_ms);
+ *   void cargadgetd_shell_<id>_draw(uint32_t *rgba, int w, int h, int stride, int64_t now_unix_ms);
  *   void cargadgetd_shell_<id>_touch(int x, int y, int action);
  *   void cargadgetd_shell_<id>_huinput(const char *event, int pressed);
  *   void cargadgetd_shell_<id>_gps_fix(int has_pos, double lat, double lon,
@@ -29,6 +28,10 @@ extern "C" {
  *       const char *title, const char *sub, const char *detail,
  *       const char *flag); // optional; one-shot
  *   void cargadgetd_shell_<id>_stop(void);
+ *   void cargadgetd_shell_<id>_attention(const char *app_id, int kind);
+ *       optional; one-time fire. Look for CARGADGETD_ATTENTION_* in cg_app.h.
+ *       Delivered once, not replayed. A missing symbol is logged and the
+ *       event is dropped.
  *
  * Optional settings, same suffixes and rules as cargadgetd_app_<id>_settings_*.
  * Missing settings_count means the shell has none. The host loader does not
@@ -50,7 +53,7 @@ extern "C" {
  * action: 0 up, 1 down, 2 move. Touch coordinates are in that app's buffer.
  */
 
-typedef void (*cargadgetd_app_draw_fn)(uint32_t *rgba, int w, int h, int stride);
+typedef void (*cargadgetd_app_draw_fn)(uint32_t *rgba, int w, int h, int stride, int context);
 typedef void (*cargadgetd_app_touch_fn)(int x, int y, int action);
 typedef void (*cargadgetd_app_ctrl_fn)(void);
 

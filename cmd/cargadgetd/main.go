@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"image"
 	"image/color"
 	"image/draw"
@@ -14,13 +13,13 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/cargadgetd/cargadgetd/internal/aaextract"
 	"github.com/cargadgetd/cargadgetd/internal/cfg"
 	"github.com/cargadgetd/cargadgetd/internal/control"
 	"github.com/cargadgetd/cargadgetd/internal/ffs"
+	"github.com/cargadgetd/cargadgetd/internal/handsfree"
 	"github.com/cargadgetd/cargadgetd/internal/livevid"
 	"github.com/cargadgetd/cargadgetd/internal/loopback"
 	"github.com/cargadgetd/cargadgetd/internal/session"
@@ -94,8 +93,10 @@ func main() {
 		log.Fatalf("control: %v", err)
 	}
 	log.Printf("control on %s %s", cn, ca)
+	shell.SetCallAudioHandler(session.LiveCallAudio)
+	shell.SetCarAudioOK(session.LiveCarAudioOK)
 
-	serve := func(rw io.ReadWriteCloser, peer string) {
+	serve := func(rw io.ReadWriteCloser, peer string) bool {
 		defer rw.Close()
 		if c, ok := rw.(net.Conn); ok {
 			armProjectionTCP(c)
@@ -109,22 +110,33 @@ func main() {
 		ssl, err := aassl.NewServerPEM(mat.Cert, mat.Key)
 		if err != nil {
 			log.Printf("ssl: %v", err)
-			return
+			return false
 		}
 		defer ssl.Close()
 		md := session.NewMD(rw, ssl, log.Default())
 		md.SetUSBBulk(strings.HasPrefix(listen, "ffs://"))
+		md.UseHandsfree(handsfree.NewBlueZ())
+		session.SetLive(md)
 		mdMu.md = md
 		defer func() {
+			session.SetLive(nil)
 			if mdMu.md == md {
 				mdMu.md = nil
 			}
 		}()
 		runSession(md, strings.HasPrefix(listen, "ffs://"))
+		select {
+		case <-md.WaitReady():
+			return true
+		default:
+			return false
+		}
 	}
 
 	if conf0.Daemon.Transport == cfg.TransportWPP {
-		runWPP(serve)
+		runWPP(func(rw io.ReadWriteCloser, peer string) {
+			serve(rw, peer)
+		})
 		return
 	}
 
@@ -219,13 +231,23 @@ func main() {
 	}
 	log.Printf("MD listening on %s %s", network, addr)
 
+	wireless := conf0.Daemon.Transport == cfg.TransportWireless
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			log.Printf("accept: %v", err)
 			continue
 		}
-		go serve(conn, conn.RemoteAddr().String())
+		if !wireless {
+			go serve(conn, conn.RemoteAddr().String())
+			continue
+		}
+		discovered := serve(conn, conn.RemoteAddr().String())
+		if exitAfterSession(conf0.Daemon.Transport, discovered) {
+			log.Printf("wireless session ended - exiting")
+			return
+		}
+		log.Printf("wireless handshake ended before session - waiting")
 	}
 }
 
@@ -285,7 +307,6 @@ func runSession(md *session.MD, usbPace bool) {
 			if pcmChunkMs < 20 {
 				pcmChunkMs = 20
 			}
-			pcmChannels = 1
 		}
 		tickSet := conf.Audio.TickMs > 0
 		if tickSet {
@@ -312,23 +333,7 @@ func runSession(md *session.MD, usbPace bool) {
 		ui := shell.New(cw, ch, sampleRate, pcmChannels)
 		ui.SetFramePeriod(framePeriod)
 		ui.SetDropFrames(conf.Shell.DropFrames)
-		if err := ui.OpenShell(shell.PluginDir, conf.Shell.ID); err != nil {
-			log.Printf("shell: %v", err)
-		}
-		pluginDirs := []string{shell.PluginDir}
-		if ids := shell.Load(ui, pluginDirs); len(ids) > 0 {
-			log.Printf("shell: loading %s", strings.Join(ids, ", "))
-			go func() {
-				if ui.WaitLoad(2 * time.Minute) {
-					log.Printf("shell apps ready: %s", strings.Join(ui.AppIDs(), ", "))
-				}
-			}()
-		} else {
-			log.Printf("shell: no libcargadgetd_app_<id>.so in %v", pluginDirs)
-		}
-		ui.StartApps()
-		ui.StartGPS(conf.GPS.Backend)
-		ui.WatchNotifications()
+		ui.SetBoot("starting")
 		defer ui.Close()
 		// Restore Pulse before plugin stop. A fault in a plugin's stop
 		// must not leave the phone player on sink.null.
@@ -336,140 +341,9 @@ func runSession(md *session.MD, usbPace bool) {
 		defer phone.Stop()
 		defer ui.Mixer().Unblock()
 
-		var pcmMu sync.Mutex
-		var audioTS uint64
-		audioTSInit := false
-		var audioOpened atomic.Bool
-		var audioOpenMu sync.Mutex
-		var videoTS atomic.Uint64
-		mixBuf := make([]int16, chunkSamples*pcmChannels)
-		usbDump := newPCMDumper("usb")
-		defer usbDump.close()
-		sendMix := func(chunks int, baseTS uint64) {
-			if !wantAudio || !audioOpened.Load() || !md.AudioFocusGranted() {
-				return
-			}
-			pcmMu.Lock()
-			defer pcmMu.Unlock()
-			if !audioTSInit {
-				audioTS = baseTS
-				audioTSInit = true
-				log.Printf("audio clock sync: audioTS=%d (video ts)", audioTS)
-			}
-			for i := 0; i < chunks; i++ {
-				if usbPace && md.AudioInFlight() >= int(session.MaxUSBAudioInFlight) {
-					return
-				}
-				audioTS += uint64(audioTick / time.Microsecond)
-				ui.Mixer().Mix(mixBuf)
-				usbDump.write(mixBuf, pcmChannels, sampleRate)
-				if err := md.SendPCM(audioTS, shell.PCM16LE(mixBuf)); err != nil {
-					if errors.Is(err, session.ErrNoAudioCredit) {
-						return
-					}
-					log.Printf("send pcm: %v", err)
-					return
-				}
-			}
-		}
-		ensureAudio := func() {
-			if !wantAudio {
-				return
-			}
-			audioOpenMu.Lock()
-			defer audioOpenMu.Unlock()
-			if audioOpened.Load() {
-				return
-			}
-			if usbPace {
-				_ = md.WaitVideoAcked(2 * time.Second)
-			}
-			if err := md.OpenAudio(); err != nil {
-				log.Printf("audio: open failed: %v", err)
-				return
-			}
-			audioOpened.Store(true)
-			pcmMu.Lock()
-			audioTSInit = false
-			pcmMu.Unlock()
-			log.Printf("audio: opened (silence until an app plays)")
-		}
-		// OpenAudio/USB must not run on the plugin play() callback stack
-		// (.so Go runtime → host cgGoPlay): that nested cgo path wedged FFS
-		// (ep2 ENOMEM) when tapping Hello.
-		audioKick := make(chan struct{}, 1)
-		ui.Mixer().SetOnPlay(func() {
-			select {
-			case audioKick <- struct{}{}:
-			default:
-			}
-		})
-		go func() {
-			for {
-				select {
-				case <-md.Done():
-					return
-				case <-audioKick:
-					ensureAudio()
-				}
-			}
-		}()
-		publishNowPlaying(md, ui)
-		go func() {
-			var touchN uint64
-			for ev := range md.Events {
-				if ev.Type == "huinput" {
-					name := string(ev.Payload)
-					log.Printf("huinput %s pressed=1 cluster", name)
-					ui.HuInput(name, 1)
-					ui.HuInput(name, 0)
-					continue
-				}
-				if ev.Type != "touch" {
-					continue
-				}
-				if ev.Channel == md.InputCh {
-					t, ok := session.ParseTouch(ev.Payload)
-					if ok {
-						act, ok := shell.MapTouch(t.Action)
-						if !ok {
-							touchN++
-							if touchN <= 8 {
-								log.Printf("touch unmapped action=%d xy=%d,%d body=%x", t.Action, t.X, t.Y, ev.Payload)
-							}
-						} else {
-							x, y := session.MapTouch(int(t.X), int(t.Y), ox, oy, cw, ch, vw, vh, inW, inH)
-							touchN++
-							if touchN <= 8 || touchN%50 == 0 {
-								log.Printf("touch #%d aa=%d,%d action=%d → ui=%d,%d act=%d (in=%dx%d codec=%dx%d)",
-									touchN, t.X, t.Y, t.Action, x, y, act, inW, inH, vw, vh)
-							}
-							ui.Touch(uint32(x), uint32(y), act)
-						}
-					}
-				}
-				for _, b := range session.ParseButtons(ev.Payload) {
-					name, ok := session.HuInputName(b.ScanCode)
-					if !ok {
-						continue
-					}
-					pressed := 0
-					if b.Pressed {
-						pressed = 1
-					}
-					log.Printf("huinput %s pressed=%d scan=%d", name, pressed, b.ScanCode)
-					ui.HuInput(name, pressed)
-				}
-				for _, k := range session.ParseKnobs(ev.Payload) {
-					name, ok := session.KnobEvent(k.Code, k.Delta)
-					if !ok {
-						continue
-					}
-					log.Printf("huinput %s pressed=1 scan=%d delta=%d", name, k.Code, k.Delta)
-					ui.HuInput(name, 1)
-				}
-			}
-		}()
+		pcm := newPCMOut(md, ui, usbPace, wantAudio, audioTick, pcmChannels, sampleRate, make([]int16, chunkSamples*pcmChannels))
+		defer pcm.close()
+		pcm.arm()
 		if wantAudio {
 			urbBytes := chunkSamples * 2 * pcmChannels
 			if usbPace {
@@ -496,192 +370,144 @@ func runSession(md *session.MD, usbPace bool) {
 			draw.Draw(dst, dst.Bounds(), &image.Uniform{C: letterbox}, image.Point{}, draw.Src)
 			draw.Draw(dst, image.Rect(ox, oy, ox+cw, oy+ch), content, image.Point{}, draw.Src)
 		}
+		// JP2026 Codec2 create segfaults if a plugin dlopen is still in progress.
+		// Open the encoder before any shell or app .so, and keep sending the boot
+		// line while those libraries load.
+		var videoDone chan struct{}
 		if !conf.Video.Live {
 			log.Printf("live video disabled (video.live=false)")
-			log.Printf("session: %v", <-errCh)
-			return
-		}
-		// JP2026 Codec2 create segfaults if a plugin dlopen is still in progress.
-		// the first frame waits until every .so has finished init.
-		if !ui.WaitLoad(2 * time.Minute) {
-			log.Printf("shell: plugin load timed out; opening encoder anyway")
-		}
-		live, err := livevid.New(livevid.Options{Width: vw, Height: vh, FPS: fps, Bitrate: 400, Paint: paint, Encoder: conf.Video.Encoder})
-		if err != nil {
-			log.Printf("livevid: %v", err)
-			return
-		}
-		defer live.Close()
-		log.Printf("live video: %dx%d ui=%dx%d pad=%d,%d @ %dfps encoder=%s cbr=%d (encode every frame)", vw, vh, cw, ch, ox, oy, fps, live.EncoderName(), live.Bitrate())
-
-		var ts uint64
-		videoStarted := false
-		streaming := true
-		nextFrame := time.Now()
-		var bypassN, skipN uint64
-		var pcmCoolUntil atomic.Int64 // unix nano; 0 = not cooling
-		var pcmCoolN atomic.Uint64
-		onAudioAckStall := func(reason string) {
-			md.AbandonAudioCredit(reason)
-			n := pcmCoolN.Add(1)
-			pcmCoolUntil.Store(time.Now().Add(2 * time.Second).UnixNano())
-			if n <= 5 || n%25 == 0 {
-				log.Printf("audio ack slow - cool-and-retry (n=%d)", n)
+		} else {
+			live, err := livevid.New(livevid.Options{Width: vw, Height: vh, FPS: fps, Bitrate: 400, Paint: paint, Encoder: conf.Video.Encoder})
+			if err != nil {
+				log.Printf("livevid: %v", err)
+				return
 			}
-		}
-		// USB: independent PCM ticker (Pixel-like). TCP: PCM glued to video loop below.
-		if usbPace && wantAudio {
+			defer live.Close()
+			log.Printf("live video: %dx%d ui=%dx%d pad=%d,%d @ %dfps encoder=%s cbr=%d (encode every frame)", vw, vh, cw, ch, ox, oy, fps, live.EncoderName(), live.Bitrate())
+			videoDone = make(chan struct{})
 			go func() {
-				tick := time.NewTicker(audioTick)
-				defer tick.Stop()
-				for {
-					select {
-					case <-md.Done():
-						return
-					case <-tick.C:
-						if !audioOpened.Load() || !md.AudioFocusGranted() {
-							continue
-						}
-						if until := pcmCoolUntil.Load(); until != 0 && time.Now().UnixNano() < until {
-							continue
-						}
-						sendMix(1, videoTS.Load())
-						if md.AudioInFlight() >= int(session.MaxUSBAudioInFlight) {
-							if err := md.WaitAudioCredit(audioTick + 20*time.Millisecond); err != nil {
-								onAudioAckStall("audio ticker")
+				defer close(videoDone)
+				runVideoLoop(md, live, pcm, usbPace, framePeriod, errCh)
+			}()
+			defer func() { <-videoDone }()
+		}
+
+		if !sessionOver(md) {
+			ui.SetBoot("loading shell")
+			if err := ui.OpenShell(shell.PluginDir, conf.Shell.ID); err != nil {
+				log.Printf("shell: %v", err)
+			}
+			pluginDirs := []string{shell.PluginDir}
+			if ids := shell.Load(ui, pluginDirs); len(ids) > 0 {
+				log.Printf("shell: loading %s", strings.Join(ids, ", "))
+			} else {
+				log.Printf("shell: no libcargadgetd_app_<id>.so in %v", pluginDirs)
+			}
+			ui.StartApps()
+			ui.StartGPS(conf.GPS.Backend)
+			ui.WatchNotifications()
+			publishNowPlaying(md, ui)
+			go func() {
+				var touchN uint64
+				for ev := range md.Events {
+					if ev.Type == "huinput" {
+						name := string(ev.Payload)
+						log.Printf("huinput %s pressed=1 cluster", name)
+						ui.HuInput(name, 1)
+						ui.HuInput(name, 0)
+						continue
+					}
+					if ev.Type != "touch" {
+						continue
+					}
+					if ev.Channel == md.InputCh {
+						t, ok := session.ParseTouch(ev.Payload)
+						if ok {
+							act, ok := shell.MapTouch(t.Action)
+							if !ok {
+								touchN++
+								if touchN <= 8 {
+									log.Printf("touch unmapped action=%d xy=%d,%d body=%x", t.Action, t.X, t.Y, ev.Payload)
+								}
+							} else {
+								x, y := session.MapTouch(int(t.X), int(t.Y), ox, oy, cw, ch, vw, vh, inW, inH)
+								touchN++
+								if touchN <= 8 || touchN%50 == 0 {
+									log.Printf("touch #%d aa=%d,%d action=%d → ui=%d,%d act=%d (in=%dx%d codec=%dx%d)",
+										touchN, t.X, t.Y, t.Action, x, y, act, inW, inH, vw, vh)
+								}
+								ui.Touch(uint32(x), uint32(y), act)
 							}
 						}
 					}
+					for _, b := range session.ParseButtons(ev.Payload) {
+						name, ok := session.HuInputName(b.ScanCode)
+						if !ok {
+							continue
+						}
+						pressed := 0
+						if b.Pressed {
+							pressed = 1
+						}
+						log.Printf("huinput %s pressed=%d scan=%d", name, pressed, b.ScanCode)
+						ui.HuInput(name, pressed)
+					}
+					for _, k := range session.ParseKnobs(ev.Payload) {
+						name, ok := session.KnobEvent(k.Code, k.Delta)
+						if !ok {
+							continue
+						}
+						log.Printf("huinput %s pressed=1 scan=%d delta=%d", name, k.Code, k.Delta)
+						ui.HuInput(name, 1)
+					}
 				}
 			}()
+			waitBoot(ui, md.Done())
 		}
-		for {
-			select {
-			case err := <-errCh:
-				log.Printf("session: %v", err)
-				return
-			default:
-			}
-			if usbPace && !md.VideoStreaming() {
-				if streaming {
-					streaming = false
-					log.Printf("video paused (MediaStop/focus loss) - waiting for StartInd")
-				}
-				time.Sleep(50 * time.Millisecond)
-				nextFrame = time.Now()
-				continue
-			}
-			if !streaming {
-				streaming = true
-				live.ForceIDR()
-				nextFrame = time.Now()
-				log.Printf("video resume - IDR after HU StartInd/focus")
-			}
-			now := time.Now()
-			if now.Before(nextFrame) {
-				time.Sleep(nextFrame.Sub(now))
-				now = time.Now()
-			} else if lag := now.Sub(nextFrame); lag >= framePeriod {
-				skip := int(lag / framePeriod)
-				ts += uint64(skip) * uint64(framePeriod/time.Microsecond)
-				skipN += uint64(skip)
-				nextFrame = now
-				if skipN <= 5 || skipN%50 == 0 {
-					log.Printf("video catch-up: skipped %d ticks (total_skip=%d)", skip, skipN)
-				}
-			}
-			ts += uint64(framePeriod / time.Microsecond)
-			videoTS.Store(ts)
-			if usbPace {
-				// One try per tick. If the previous AU is still unacked, drop
-				// this frame and encode a current one on the next credit -
-				// do not spin until MediaAck (that froze gears/Link on Subaru).
-				wait := framePeriod
-				if time.Now().After(nextFrame) {
-					wait = 0
-				}
-				err := md.ReserveVideoCredit(wait)
-				if err != nil {
-					if errors.Is(err, session.ErrNoVideoCredit) {
-						// Ack RTT is ~80ms. Past VideoAckGiveUp the ack is not
-						// coming: drop that credit and send a new keyframe.
-						// Do not retransmit the unacked AU.
-						if md.GiveUpVideoAck(session.VideoAckGiveUp) {
-							live.NotePipeSlow()
-							live.ForceIDR()
-						}
-						bypassN++
-						if bypassN <= 5 || bypassN%50 == 0 {
-							log.Printf("video drop: waiting MediaAck (dropped=%d last_ack_age=%s)",
-								bypassN, md.LastVideoAckAgeLabel())
-						}
-						nextFrame = nextFrame.Add(framePeriod)
-						continue
-					}
-					log.Printf("video credit: %v", err)
-					if err.Error() == "session done" {
-						return
-					}
-					nextFrame = nextFrame.Add(framePeriod)
-					continue
-				}
-			}
-			au, err := live.Encode(now)
-			if err != nil || len(au) == 0 {
-				if usbPace {
-					md.ReleaseVideoCredit()
-				}
-				if err != nil {
-					log.Printf("live encode: %v", err)
-				}
-				nextFrame = nextFrame.Add(framePeriod)
-				continue
-			}
-			t0 := time.Now()
-			if usbPace {
-				err = md.SendH264Reserved(ts, au)
-			} else {
-				_, err = md.SendH264Credit(ts, au)
-			}
-			if err != nil {
-				if errors.Is(err, session.ErrNoVideoCredit) {
-					bypassN++
-					if bypassN <= 5 || bypassN%50 == 0 {
-						log.Printf("video hold: skip frame (waiting MediaAck, total_hold=%d)", bypassN)
-					}
-				} else {
-					log.Printf("send h264: %v (au=%dB wait=%v)", err, len(au), time.Since(t0).Round(time.Millisecond))
-				}
-				nextFrame = nextFrame.Add(framePeriod)
-				continue
-			}
-			if !videoStarted {
-				videoStarted = true
-				log.Printf("first video AU on wire")
-				// Home grid never calls play(). Harman fills ~4s of video then
-				// stops MediaAck if the audio channel (the presentation clock)
-				// was never opened. Silence ticks keep the sink fed.
-				if wantAudio {
-					select {
-					case audioKick <- struct{}{}:
-					default:
-					}
-				}
-			}
-			if d := time.Since(t0); d > 100*time.Millisecond {
-				log.Printf("send h264 slow: au=%dB wait=%v", len(au), d.Round(time.Millisecond))
-				if d > 150*time.Millisecond {
-					live.NotePipeSlow()
-				}
-			}
-			if audioOpened.Load() && md.AudioFocusGranted() && !usbPace {
-				sendMix(1, ts)
-			}
-			nextFrame = nextFrame.Add(framePeriod)
+		ui.ClearBoot()
+		if videoDone == nil {
+			log.Printf("session: %v", <-errCh)
 		}
 	case err := <-errCh:
 		log.Printf("session ended early (handshake/SDR): %v", err)
 		return
+	}
+}
+
+func sessionOver(md *session.MD) bool {
+	select {
+	case <-md.Done():
+		return true
+	default:
+		return false
+	}
+}
+
+// waitBoot blocks until app dlopen and shell_init have finished, or the session ends.
+func waitBoot(ui *shell.Shell, stop <-chan struct{}) {
+	loadDone := make(chan struct{})
+	go func() {
+		if !ui.WaitLoad(2 * time.Minute) {
+			log.Printf("shell: plugin load timed out")
+		} else if ids := ui.AppIDs(); len(ids) > 0 {
+			log.Printf("shell apps ready: %s", strings.Join(ids, ", "))
+		}
+		close(loadDone)
+	}()
+	shellDone := make(chan struct{})
+	go func() {
+		ui.WaitShell(2 * time.Minute)
+		close(shellDone)
+	}()
+	select {
+	case <-stop:
+		return
+	case <-loadDone:
+	}
+	select {
+	case <-stop:
+		return
+	case <-shellDone:
 	}
 }
 
@@ -735,6 +561,13 @@ func stopGadgetAgent() {
 
 func bytesTrim(b []byte) string {
 	return strings.TrimSpace(string(b))
+}
+
+// exitAfterSession reports that a wireless projection which reached service
+// discovery is finished, so the process should leave the way USB does after
+// head-unit traffic. A handshake that never discovered services keeps listening.
+func exitAfterSession(transport string, discovered bool) bool {
+	return transport == cfg.TransportWireless && discovered
 }
 
 // effectiveListen is daemon.listen, with two adjustments. Wireless and wpp

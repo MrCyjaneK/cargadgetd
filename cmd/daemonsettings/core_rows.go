@@ -32,7 +32,7 @@ type coreSpec struct {
 
 var coreSpecs = []coreSpec{
 	{label: "Debug logging", kind: settingBool, get: boolBit(func(s coreState) bool { return s.debug }), set: saveBit(saveDebug)},
-	{label: "Shell", kind: settingString, get: func(s coreState) string { return s.shellID }, set: saveShell},
+	{label: "Shell", kind: settingEnum, enumsFn: shellEnums, get: func(s coreState) string { return shellChoiceLabel(s.shellID) }, set: saveShell},
 	{label: "Shell drop frames", kind: settingInt, get: func(s coreState) string { return strconv.Itoa(s.dropFrames) }, set: saveInt(0, 1000, "shell", "drop_frames")},
 	{label: "Audio enabled", kind: settingBool, get: boolBit(func(s coreState) bool { return s.audio }), set: saveBit(saveAudio)},
 	{label: "Force audio primes", kind: settingBool, get: boolBit(func(s coreState) bool { return s.forcePrime }), set: saveBit(saveForcePrime)},
@@ -68,6 +68,8 @@ var coreSpecs = []coreSpec{
 	}, get: func(s coreState) string { return cfg.TransportTitle(s.transport) }, set: saveTransport},
 	{label: "Head unit", kind: settingEnum, enumsFn: peerEnums, accept: peerChoice, get: func(s coreState) string { return peerChoiceLabel(s.peer) }, set: savePeer},
 	{label: "Listen", kind: settingString, get: func(s coreState) string { return s.listen }, set: saveListen},
+	{label: "Phone make and model", kind: settingString, get: func(s coreState) string { return s.phone }, set: savePhone},
+	{label: "Head unit label", kind: settingString, get: func(s coreState) string { return s.headUnit }, set: saveHeadUnit},
 	{label: "Control", kind: settingString, get: func(s coreState) string { return s.control }, set: saveControl},
 	{label: "Certs", kind: settingString, get: func(s coreState) string { return s.certs }, set: saveCerts},
 	{label: "Gadget path", kind: settingString, get: func(s coreState) string { return s.gadgetPath }, set: saveGadgetPath},
@@ -207,6 +209,22 @@ func runGadget(args ...string) error {
 		return errString(err.Error() + " (" + msg + ")")
 	}
 	return nil
+}
+
+func identityOr(v, fallback string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return fallback
+	}
+	return v
+}
+
+func savePhone(v string) error {
+	return patchSectionKey(userConfigPath(), "daemon", "phone_make_and_model", identityOr(v, "cargadgetd"))
+}
+
+func saveHeadUnit(v string) error {
+	return patchSectionKey(userConfigPath(), "daemon", "head_unit_label", identityOr(v, "linux"))
 }
 
 func saveListen(v string) error {

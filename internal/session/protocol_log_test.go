@@ -16,10 +16,6 @@ func TestKnownMessagesLogWithoutChangingVideo(t *testing.T) {
 	m := NewMD(nil, nil, log.New(&buf, "", 0))
 	m.videoStreaming.Store(true)
 
-	// ByeByeRequest reason=POWER_DOWN (field 1 = 7).
-	if err := m.handle(0, 0, []byte{0x00, 0x0f, 0x08, 0x07}); err != nil {
-		t.Fatal(err)
-	}
 	// VideoFocusRequest mode=NATIVE (field 2 = 2), reason=LAUNCH_NATIVE (field 3 = 2).
 	if err := m.handle(m.VideoCh, 0, []byte{0x80, 0x07, 0x10, 0x02, 0x18, 0x02}); err != nil {
 		t.Fatal(err)
@@ -31,15 +27,77 @@ func TestKnownMessagesLogWithoutChangingVideo(t *testing.T) {
 		t.Fatalf("logged message enqueued %x", msg.payload)
 	}
 	got := buf.String()
-	if !strings.Contains(got, "byebye request reason=POWER_DOWN") {
-		t.Fatalf("log %q", got)
-	}
 	if !strings.Contains(got, "video focus request mode=NATIVE reason=LAUNCH_NATIVE") {
 		t.Fatalf("log %q", got)
 	}
 
 	if err := m.handle(0, 0, []byte{0x00, 0x20}); err == nil {
 		t.Fatal("unknown control message should stay fatal in strict mode")
+	}
+}
+
+func TestByeByeRequestEndsSession(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body byte
+		want string
+	}{
+		{name: "user selection", body: 0x01, want: "USER_SELECTION"},
+		{name: "power down", body: 0x07, want: "POWER_DOWN"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			m := NewMD(nil, nil, log.New(&buf, "", 0))
+			m.videoStreaming.Store(true)
+			if err := m.handle(0, 0, []byte{0x00, 0x0f, 0x08, tc.body}); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-m.Done():
+			default:
+				t.Fatal("termination ByeBye should end the session")
+			}
+			msg, ok := tryCtrl(m)
+			if !ok || len(msg.payload) != 2 || msg.payload[0] != 0x00 || msg.payload[1] != 0x10 {
+				t.Fatalf("ByeByeResponse = %v %x", ok, msg.payload)
+			}
+			if !strings.Contains(buf.String(), "byebye request reason="+tc.want) {
+				t.Fatalf("log %q", buf.String())
+			}
+		})
+	}
+}
+
+func TestByeByeProbeKeepsSession(t *testing.T) {
+	var buf bytes.Buffer
+	m := NewMD(nil, nil, log.New(&buf, "", 0))
+	m.videoStreaming.Store(true)
+	if err := m.handle(0, 0, []byte{0x00, 0x0f, 0x08, byeByeReasonProbe}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-m.Done():
+		t.Fatal("PROBE_SUPPORTED must not end the session")
+	default:
+	}
+	if !m.VideoStreaming() {
+		t.Fatal("probe must leave video streaming")
+	}
+	msg, ok := tryCtrl(m)
+	if !ok || len(msg.payload) != 2 || msg.payload[0] != 0x00 || msg.payload[1] != 0x10 {
+		t.Fatalf("ByeByeResponse = %v %x", ok, msg.payload)
+	}
+	if !strings.Contains(buf.String(), "byebye probe - session stays up") {
+		t.Fatalf("log %q", buf.String())
+	}
+}
+
+func tryCtrl(m *MD) (outMsg, bool) {
+	select {
+	case msg := <-m.ctrlQ:
+		return msg, true
+	default:
+		return outMsg{}, false
 	}
 }
 

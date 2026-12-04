@@ -6,14 +6,40 @@
 #include <stdlib.h>
 #include <string.h>
 
-extern void cgGoPlay(const int16_t *pcm, int nframes, int channels, int sample_rate);
+extern void cargadgetd_internal_play(const int16_t *pcm, int nframes, int channels, int sample_rate);
+extern void cargadgetd_internal_attention(char *app_id, int kind);
+extern void cargadgetd_internal_call_audio(int active, int use_car);
+extern int cargadgetd_internal_car_audio_ok(void);
 
 static void host_play(const int16_t *pcm, int nframes, int channels, int sample_rate)
 {
-	cgGoPlay(pcm, nframes, channels, sample_rate);
+	cargadgetd_internal_play(pcm, nframes, channels, sample_rate);
+}
+
+static void host_attention(const char *app_id, int kind)
+{
+	cargadgetd_internal_attention((char *)app_id, kind);
+}
+
+static void host_call_audio(int active, int use_car)
+{
+	cargadgetd_internal_call_audio(active, use_car);
+}
+
+static int host_car_audio_ok(void)
+{
+	return cargadgetd_internal_car_audio_ok();
 }
 
 static struct cargadgetd_host g_host;
+
+static void host_bind(void)
+{
+	g_host.play = host_play;
+	g_host.attention = host_attention;
+	g_host.call_audio = host_call_audio;
+	g_host.car_audio_ok = host_car_audio_ok;
+}
 
 void cg_host_set_frame_ms(int ms)
 {
@@ -21,13 +47,13 @@ void cg_host_set_frame_ms(int ms)
 		ms = 33;
 	else if (ms < 16)
 		ms = 16;
-	g_host.play = host_play;
+	host_bind();
 	g_host.frame_ms = ms;
 }
 
 struct cargadgetd_host *cg_host_get(void)
 {
-	g_host.play = host_play;
+	host_bind();
 	if (g_host.frame_ms <= 0)
 		g_host.frame_ms = 33;
 	return &g_host;

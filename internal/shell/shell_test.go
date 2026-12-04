@@ -164,6 +164,28 @@ func TestDrawPlaceholderWithoutShell(t *testing.T) {
 	}
 }
 
+func TestBootLineReplacesPlaceholder(t *testing.T) {
+	s := New(800, 480, 48000, 2)
+	s.SetBoot("starting")
+	dst := image.NewRGBA(image.Rect(0, 0, 800, 480))
+	s.Draw(dst, time.Now())
+	init := image.NewRGBA(dst.Bounds())
+	drawInitPlaceholder(init, "")
+	if bytes.Equal(dst.Pix, init.Pix) {
+		t.Fatal("boot line still looks like init")
+	}
+	want := image.NewRGBA(dst.Bounds())
+	drawBootLine(want, "starting")
+	if !bytes.Equal(dst.Pix, want.Pix) {
+		t.Fatal("boot frame mismatch")
+	}
+	s.ClearBoot()
+	s.Draw(dst, time.Now())
+	if !bytes.Equal(dst.Pix, init.Pix) {
+		t.Fatal("clear boot did not restore init")
+	}
+}
+
 func TestDrawErrorWhenShellMissing(t *testing.T) {
 	s := New(800, 480, 48000, 2)
 	if err := s.OpenShell(t.TempDir(), "neon"); err == nil {
@@ -200,9 +222,10 @@ func (b *blockSurf) draw(*image.RGBA, time.Time) {
 	b.once.Do(func() { close(b.started) })
 	<-b.release
 }
-func (b *blockSurf) touch(int, int, int) {}
-func (b *blockSurf) huinput(string, int) {}
-func (b *blockSurf) stop()               {}
+func (b *blockSurf) touch(int, int, int)        {}
+func (b *blockSurf) huinput(string, int)        {}
+func (b *blockSurf) stop()                      {}
+func (b *blockSurf) attention(string, int) bool { return true }
 
 func TestDrawErrorWhenDrawHangs(t *testing.T) {
 	s := New(800, 480, 48000, 2)
@@ -335,6 +358,7 @@ func (recPlug) draw(*image.RGBA, time.Time)       {}
 func (recPlug) touch(int, int, int)               {}
 func (recPlug) huinput(string, int)               {}
 func (recPlug) stop()                             {}
+func (recPlug) attention(string, int) bool        { return true }
 func (r *recPlug) gpsFix(int, float64, float64, float64, int, int, int, float64, string) {
 	r.fixes++
 }
@@ -378,6 +402,48 @@ func TestGPSBroadcastReplaysFixAndDropsSat(t *testing.T) {
 	}
 	if len(a.gps) != 2 || plug.fixes != 1 {
 		t.Fatalf("sticky fix was sent again maps=%v shell=%d", a.gps, plug.fixes)
+	}
+}
+
+type attnPlug struct {
+	ev   []string
+	miss bool
+}
+
+func (attnPlug) init(int, int, int)                {}
+func (attnPlug) pushApp(*App)                      {}
+func (attnPlug) notif(string, string, *image.RGBA) {}
+func (attnPlug) draw(*image.RGBA, time.Time)       {}
+func (attnPlug) touch(int, int, int)               {}
+func (attnPlug) huinput(string, int)               {}
+func (attnPlug) stop()                             {}
+func (p *attnPlug) attention(id string, kind int) bool {
+	if p.miss {
+		return false
+	}
+	p.ev = append(p.ev, id+":"+string(rune('0'+kind+1)))
+	return true
+}
+
+func TestAttentionIsOneTimeFire(t *testing.T) {
+	s := New(800, 480, 48000, 2)
+	rec := &attnPlug{}
+	s.noteAttention("phone", 1)
+	s.noteAttention("phone", 0)
+	s.noteAttention("phone", 1)
+	s.fireAttention(rec)
+	if len(rec.ev) != 3 || rec.ev[0] != "phone:2" || rec.ev[1] != "phone:1" || rec.ev[2] != "phone:2" {
+		t.Fatalf("fired %v", rec.ev)
+	}
+	s.fireAttention(rec)
+	if len(rec.ev) != 3 {
+		t.Fatal("attention replayed")
+	}
+	s.noteAttention("phone", -1)
+	s.fireAttention(&attnPlug{miss: true})
+	s.fireAttention(rec)
+	if len(rec.ev) != 3 {
+		t.Fatal("dropped attention was replayed")
 	}
 }
 

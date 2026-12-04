@@ -2,7 +2,13 @@ package session
 
 import (
 	"fmt"
+	"strings"
 	"time"
+
+	"google.golang.org/protobuf/encoding/prototext"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/cargadgetd/cargadgetd/internal/aapb"
 )
 
 func (m *MD) capturef(kind, format string, args ...any) {
@@ -25,7 +31,7 @@ func (m *MD) capturef(kind, format string, args ...any) {
 }
 
 func formatInputCapture(body []byte) string {
-	inner := formatProtoInner(body)
+	inner := inputProtoText(body)
 	if t, ok := ParseTouch(body); ok {
 		if inner != "" {
 			return fmt.Sprintf("touch=%d,%d action=%d proto=%s", t.X, t.Y, t.Action, inner)
@@ -33,7 +39,18 @@ func formatInputCapture(body []byte) string {
 		return fmt.Sprintf("touch=%d,%d action=%d", t.X, t.Y, t.Action)
 	}
 	if inner == "" {
-		return "(empty)"
+		if len(body) == 0 {
+			return "(empty)"
+		}
+		return fmt.Sprintf("proto=%x", body)
 	}
 	return "proto=" + inner
+}
+
+func inputProtoText(body []byte) string {
+	var rep aapb.InputReport
+	if proto.Unmarshal(body, &rep) != nil {
+		return ""
+	}
+	return strings.TrimSpace(prototext.Format(&rep))
 }

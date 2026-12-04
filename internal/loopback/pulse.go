@@ -677,7 +677,12 @@ func (p *pulseLoopback) startCapture() error {
 	cmd.Env = pulseChildEnv(src)
 	pw := os.NewFile(uintptr(w), "parec-stdout")
 	cmd.Stdout = pw
-	cmd.Stderr = os.Stderr
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		_ = pw.Close()
+		_ = syscall.Close(r)
+		return err
+	}
 	if err := cmd.Start(); err != nil {
 		_ = pw.Close()
 		_ = syscall.Close(r)
@@ -685,12 +690,26 @@ func (p *pulseLoopback) startCapture() error {
 	}
 	_ = pw.Close()
 
-	if err := pinSourceOutput(cmd.Process.Pid, src); err != nil {
-		_ = syscall.Close(r)
+	waitParec := func() error {
+		sc := bufio.NewScanner(stderr)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if line != "" {
+				fmt.Fprintf(os.Stderr, "loopback: parec: %s\n", line)
+			}
+		}
+		return cmd.Wait()
+	}
+	killParec := func() {
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
 		}
+		_ = waitParec()
+	}
+
+	if err := pinSourceOutput(cmd.Process.Pid, src); err != nil {
+		_ = syscall.Close(r)
+		killParec()
 		return err
 	}
 
@@ -698,10 +717,7 @@ func (p *pulseLoopback) startCapture() error {
 	if p.wantOff || p.halted {
 		p.mu.Unlock()
 		_ = syscall.Close(r)
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		}
+		killParec()
 		return nil
 	}
 	p.cmd = cmd
@@ -710,7 +726,7 @@ func (p *pulseLoopback) startCapture() error {
 	fmt.Fprintf(os.Stderr, "loopback: record %s\n", src)
 	startPCMCapture(r)
 	go func() {
-		err := cmd.Wait()
+		err := waitParec()
 		stopPCMCapture()
 		p.mu.Lock()
 		if p.cmd == cmd {

@@ -1,6 +1,10 @@
 package session
 
-import "sort"
+import (
+	"sort"
+
+	"github.com/cargadgetd/cargadgetd/internal/aapb"
+)
 
 // huInput is a named GAL key dispatched to plugins as
 //
@@ -35,9 +39,10 @@ var huInputs = []struct {
 	{23, "dpad_click"},
 	{24, "volume_up"},
 	{25, "volume_down"},
+	{66, "enter"},
 	{79, "headsethook"},
 	{81, "plus"},
-	{82, "menu"}, // Android KEYCODE_MENU. Code 2 stays the DHU soft-right menu.
+	{82, "menu"},
 	{84, "search"},
 	{85, "playpause"},
 	{86, "stop"},
@@ -84,11 +89,8 @@ func HuInputName(code int) (string, bool) {
 	return "", false
 }
 
-// handshakeButtons is the set we advertise: every known GAL key, plus any
-// extra codes the HU listed in SDR (vendor / newer keys).
 func handshakeButtons(hu []int) []int {
-	known := huInputCodes()
-	seen := make(map[int]bool, len(known)+len(hu))
+	seen := make(map[int]bool, len(hu))
 	var out []int
 	add := func(c int) {
 		if c <= 0 || seen[c] {
@@ -97,27 +99,30 @@ func handshakeButtons(hu []int) []int {
 		seen[c] = true
 		out = append(out, c)
 	}
-	for _, c := range known {
-		add(c)
-	}
-	for _, c := range hu {
-		add(c)
+	if len(hu) == 0 {
+		for _, c := range huInputCodes() {
+			add(c)
+		}
+	} else {
+		for _, c := range hu {
+			add(c)
+		}
 	}
 	sort.Ints(out)
 	return out
 }
 
-// handshakeBody is KeyBindingRequest.keycodes in the packed form LIVI's
-// proto declares (repeated int32 keycodes = 1 [packed = true]).
+// handshakeBody is KeyBindingRequest.keycodes, packed the way the protocol
+// declares repeated int32 keycodes.
 func handshakeBody(codes []int) []byte {
-	var inner []byte
+	msg := &aapb.KeyBindingRequest{}
 	for _, c := range codes {
 		if c <= 0 {
 			continue
 		}
-		inner = appendVarint(inner, uint64(c))
+		msg.Keycodes = append(msg.Keycodes, int32(c))
 	}
-	return encodeLenDelim(1, inner)
+	return marshalProto(msg)
 }
 
 // KnobEvent is the plugin name for one detent of a relative key (LIVI sends
@@ -131,18 +136,4 @@ func KnobEvent(code, delta int) (string, bool) {
 		return name + "_cw", true
 	}
 	return name + "_ccw", true
-}
-
-func appendVarint(dst []byte, v uint64) []byte {
-	for v >= 0x80 {
-		dst = append(dst, byte(v)|0x80)
-		v >>= 7
-	}
-	return append(dst, byte(v))
-}
-
-func encodeLenDelim(field int, inner []byte) []byte {
-	out := appendVarint(nil, uint64(field<<3|2))
-	out = appendVarint(out, uint64(len(inner)))
-	return append(out, inner...)
 }

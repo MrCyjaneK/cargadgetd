@@ -184,14 +184,21 @@ func TestCoreListenRoundTrip(t *testing.T) {
 	})
 	configUser = user
 	configSearch = []string{user}
-	if coreSettingsSetString(0, "not a shell") == 0 {
-		t.Fatal("bad shell accepted")
-	}
+	shellRow := -1
 	listen := -1
 	for i := 0; i < coreSettingsCount(); i++ {
+		if coreSettingsLabel(i) == "Shell" && coreSettingsType(i) == settingEnum {
+			shellRow = i
+		}
 		if coreSettingsLabel(i) == "Listen" && coreSettingsType(i) == settingString {
 			listen = i
 		}
+	}
+	if shellRow < 0 {
+		t.Fatal("no shell row")
+	}
+	if coreSettingsSetEnum(shellRow, "not a shell") == 0 {
+		t.Fatal("bad shell accepted")
 	}
 	if listen < 0 {
 		t.Fatal("no listen row")
@@ -413,5 +420,118 @@ func TestSaveVideoSize(t *testing.T) {
 	}
 	if err := saveVideoSize("640x480"); err == nil {
 		t.Fatal("unknown size accepted")
+	}
+}
+
+func TestCoreShellEnum(t *testing.T) {
+	dir := t.TempDir()
+	user := filepath.Join(dir, "config.yaml")
+	plugins := filepath.Join(dir, "plugins")
+	if err := os.MkdirAll(plugins, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	prevS, prevU, prevDir := configSearch, configUser, shellPluginDir
+	t.Cleanup(func() {
+		configSearch, configUser, shellPluginDir = prevS, prevU, prevDir
+	})
+	configUser = user
+	configSearch = []string{user}
+	shellPluginDir = plugins
+
+	row := -1
+	for i := 0; i < coreSettingsCount(); i++ {
+		if coreSettingsLabel(i) == "Shell" && coreSettingsType(i) == settingEnum {
+			row = i
+		}
+	}
+	if row < 0 {
+		t.Fatal("no shell row")
+	}
+	if coreSettingsEnums(row) != "error" {
+		t.Fatalf("empty menu %q", coreSettingsEnums(row))
+	}
+	if coreSettingsGetEnum(row) != "error" {
+		t.Fatalf("empty value %q", coreSettingsGetEnum(row))
+	}
+	if coreSettingsSetEnum(row, "error") == 0 {
+		t.Fatal("error shell saved")
+	}
+	if coreSettingsError() != "no shell installed" {
+		t.Fatalf("err %q", coreSettingsError())
+	}
+	if _, err := os.Stat(user); !os.IsNotExist(err) {
+		t.Fatal("error option wrote config")
+	}
+
+	for _, name := range []string{
+		"libcargadgetd_shell_night.so",
+		"libcargadgetd_shell_basic.so",
+		"libcargadgetd_app_hello.so",
+		"libcargadgetd_shell_foo-bar.so",
+		"notes.so",
+	} {
+		if err := os.WriteFile(filepath.Join(plugins, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if coreSettingsEnums(row) != "basic,night" {
+		t.Fatalf("menu %q", coreSettingsEnums(row))
+	}
+	if coreSettingsGetEnum(row) != "basic" {
+		t.Fatalf("default %q", coreSettingsGetEnum(row))
+	}
+	if coreSettingsSetEnum(row, "night") != 0 {
+		t.Fatal(coreSettingsError())
+	}
+	if loadCore().shellID != "night" || coreSettingsGetEnum(row) != "night" {
+		t.Fatalf("stored %s shown %q", loadCore().shellID, coreSettingsGetEnum(row))
+	}
+	if coreSettingsSetEnum(row, "neon") == 0 {
+		t.Fatal("missing shell accepted")
+	}
+	if coreSettingsSetEnum(row, "error") == 0 {
+		t.Fatal("error accepted while shells are installed")
+	}
+	if err := os.WriteFile(user, []byte("shell:\n  id: neon\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if loadCore().shellID != "neon" || coreSettingsGetEnum(row) != "neon" {
+		t.Fatalf("uninstalled shown %q stored %s", coreSettingsGetEnum(row), loadCore().shellID)
+	}
+}
+
+func TestCoreIdentityDefaults(t *testing.T) {
+	dir := t.TempDir()
+	user := filepath.Join(dir, "config.yaml")
+	prevS, prevU := configSearch, configUser
+	t.Cleanup(func() {
+		configSearch, configUser = prevS, prevU
+	})
+	configUser = user
+	configSearch = []string{user}
+	phone, label := -1, -1
+	for i := 0; i < coreSettingsCount(); i++ {
+		if coreSettingsLabel(i) == "Phone make and model" && coreSettingsType(i) == settingString {
+			phone = i
+		}
+		if coreSettingsLabel(i) == "Head unit label" && coreSettingsType(i) == settingString {
+			label = i
+		}
+	}
+	if phone < 0 || label < 0 {
+		t.Fatal("identity rows")
+	}
+	if coreSettingsGetString(phone) != "cargadgetd" || coreSettingsGetString(label) != "linux" {
+		t.Fatalf("defaults %q %q", coreSettingsGetString(phone), coreSettingsGetString(label))
+	}
+	if coreSettingsSetString(phone, "Pixel") != 0 || coreSettingsSetString(label, "  ") != 0 {
+		t.Fatal(coreSettingsError())
+	}
+	st := loadCore()
+	if st.phone != "Pixel" || st.headUnit != "linux" {
+		t.Fatalf("stored phone %q label %q", st.phone, st.headUnit)
+	}
+	if coreSettingsGetString(label) != "linux" {
+		t.Fatalf("blank label stored %q", coreSettingsGetString(label))
 	}
 }

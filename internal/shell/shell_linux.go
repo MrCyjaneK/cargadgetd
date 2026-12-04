@@ -27,6 +27,7 @@ void cg_shell_gps_fix(struct cg_shell_syms *s, int has_pos, double lat, double l
 void cg_shell_gps_sat(struct cg_shell_syms *s, int gain, const char *kicker, const char *title,
 	const char *sub, const char *detail, const char *flag);
 void cg_shell_stop(struct cg_shell_syms *s);
+int cg_shell_attention(struct cg_shell_syms *s, const char *app_id, int kind);
 */
 import "C"
 
@@ -137,6 +138,15 @@ func (p *shellPlug) huinput(event string, pressed int) {
 
 func (p *shellPlug) stop() {
 	C.cg_shell_stop(p.syms)
+}
+
+func (p *shellPlug) attention(id string, kind int) bool {
+	if id == "" && kind >= 0 {
+		return false
+	}
+	cid := C.CString(id)
+	defer C.free(unsafe.Pointer(cid))
+	return C.cg_shell_attention(p.syms, cid, C.int(kind)) != 0
 }
 
 func (p *shellPlug) gpsFix(hasPos int, lat, lon, accM float64, hasSpeed, kmh, hasCourse int, course float64, errMsg string) {

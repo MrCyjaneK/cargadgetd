@@ -1,5 +1,11 @@
 package session
 
+import (
+	"google.golang.org/protobuf/proto"
+
+	"github.com/cargadgetd/cargadgetd/internal/aapb"
+)
+
 // Media playback channel messages. LIVI's MediaPlaybackStatusMessageId:
 // status 0x8001, input 0x8002, metadata 0x8003.
 const (
@@ -42,31 +48,36 @@ func bytesEqual(a, b []byte) bool {
 // EncodePlaybackMetadata is MediaPlaybackMetadataNotification.
 // Field 2 is the artist and field 3 is the album: that is how LIVI reads them.
 func EncodePlaybackMetadata(title, artist, album string, art []byte, duration int) []byte {
-	var b []byte
-	b = append(b, encodeLenDelim(1, []byte(title))...)
-	b = append(b, encodeLenDelim(2, []byte(artist))...)
-	b = append(b, encodeLenDelim(3, []byte(album))...)
+	msg := &aapb.MediaPlaybackMetadata{
+		Title:  proto.String(title),
+		Artist: proto.String(artist),
+		Album:  proto.String(album),
+	}
 	if len(art) > 0 {
-		b = append(b, encodeLenDelim(4, art)...)
+		msg.AlbumArt = art
 	}
 	if duration > 0 {
-		b = append(b, encodeProtoVarint(6, uint64(duration))...)
+		d := uint32(duration)
+		msg.DurationSeconds = &d
 	}
-	return b
+	return marshalProto(msg)
 }
 
 // EncodePlaybackStatus is MediaPlaybackStatusNotification.
 func EncodePlaybackStatus(state int, app string, position int) []byte {
-	var b []byte
-	if state > 0 {
-		b = append(b, encodeProtoVarint(1, uint64(state))...)
-	}
-	b = append(b, encodeLenDelim(2, []byte(app))...)
 	if position < 0 {
 		position = 0
 	}
-	b = append(b, encodeProtoVarint(3, uint64(position))...)
-	return b
+	pos := uint32(position)
+	msg := &aapb.MediaPlaybackStatus{
+		MediaAppName:            proto.String(app),
+		PlaybackPositionSeconds: &pos,
+	}
+	if state > 0 {
+		s := int32(state)
+		msg.State = &s
+	}
+	return marshalProto(msg)
 }
 
 // MediaPlaybackCh is the advertised media-playback service, or 0.
@@ -125,16 +136,16 @@ func clusterPadAction(v int) (string, bool) {
 }
 
 func (m *MD) onClusterPad(channel uint8, body []byte) {
-	v, ok := protoVarintField(body, 1)
-	if !ok {
+	var in aapb.InstrumentClusterInput
+	if proto.Unmarshal(body, &in) != nil || in.Action == nil {
 		m.log.Printf("media playback input ch=%d missing action body=%x", channel, body)
 		return
 	}
-	name, known := clusterPadAction(int(v))
+	name, known := clusterPadAction(int(in.GetAction()))
 	if !known {
-		m.log.Printf("media playback input ch=%d action=%d", channel, v)
+		m.log.Printf("media playback input ch=%d action=%d", channel, in.GetAction())
 		return
 	}
-	m.log.Printf("media playback input ch=%d action=%d %s", channel, v, name)
+	m.log.Printf("media playback input ch=%d action=%d %s", channel, in.GetAction(), name)
 	m.emit(Event{Type: "huinput", Channel: channel, Payload: []byte(name)})
 }

@@ -3,37 +3,34 @@ package wpp
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
 	"testing"
 	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/cargadgetd/cargadgetd/internal/aapb"
 )
+
+func init() { pingEvery = time.Hour }
 
 // LIVI's version request for channel 36: major 6, minor 0, 5180 MHz.
 var liviVersion = []byte{0x00, 0x07, 0x00, 0x04, 0x08, 0x06, 0x10, 0x00, 0x20, 0xbc, 0x28}
 
 func TestVersionBodyHasNoPhoneInfo(t *testing.T) {
 	body := versionBody([]byte{0x08, 0x01, 0x10, 0x00, 0x18, 0x00, 0x20, 0x24})
-	fields, err := parseProto(body)
-	if err != nil {
+	var ver aapb.WifiVersionResponse
+	if err := proto.Unmarshal(body, &ver); err != nil {
 		t.Fatal(err)
 	}
-	var major, minor, status uint64
-	for _, f := range fields {
-		switch f.num {
-		case 1:
-			major = f.u
-		case 2:
-			minor = f.u
-		case 4:
-			status = f.u
-		default:
-			t.Fatalf("field %d", f.num)
-		}
+	if ver.GetMajorVersion() != 1 || ver.GetMinorVersion() != 0 || ver.GetStatus() != 0 {
+		t.Fatalf("major=%d minor=%d status=%d", ver.GetMajorVersion(), ver.GetMinorVersion(), ver.GetStatus())
 	}
-	if major != 1 || minor != 0 || status != 0 {
-		t.Fatalf("major=%d minor=%d status=%d", major, minor, status)
+	if len(ver.ProtoReflect().GetUnknown()) != 0 {
+		t.Fatalf("extra fields %x", ver.ProtoReflect().GetUnknown())
 	}
 	if !bytes.Equal(startBody(), []byte{0x18, 0x00}) {
 		t.Fatalf("start %x", startBody())
@@ -334,6 +331,64 @@ func TestDriveFollowsMovedPort(t *testing.T) {
 	<-errCh
 }
 
+func TestDriveFollowsSamePortRestart(t *testing.T) {
+	hu, phone := net.Pipe()
+	defer hu.Close()
+	defer phone.Close()
+	_ = hu.SetDeadline(time.Now().Add(3 * time.Second))
+
+	followed := make(chan Setup, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- Drive(context.Background(), phone, func(func() Setup) error { return nil }, nil, func(s Setup) error {
+			followed <- s
+			return nil
+		})
+	}()
+
+	first := appendKeyBytes(nil, 1, "192.168.3.1")
+	first = appendKeyVarint(first, 2, 30515)
+	if err := writeFrame(hu, idStart, first); err != nil {
+		t.Fatal(err)
+	}
+	if f := mustFrame(t, hu); f.id != idInfoReq {
+		t.Fatalf("info id=%d", f.id)
+	}
+	mustStartReply(t, hu)
+	info := appendKeyBytes(nil, 1, "HU")
+	info = appendKeyBytes(info, 2, "pw")
+	info = appendKeyVarint(info, 4, securityWPA2)
+	if err := writeFrame(hu, idInfo, info); err != nil {
+		t.Fatal(err)
+	}
+	if st := mustFrame(t, hu); st.id != idConnect {
+		t.Fatalf("connect id=%d", st.id)
+	}
+
+	again := appendKeyBytes(nil, 1, "192.168.3.1")
+	again = appendKeyVarint(again, 2, 30515)
+	if err := writeFrame(hu, idStart, again); err != nil {
+		t.Fatal(err)
+	}
+	if f := mustFrame(t, hu); f.id != idInfoReq {
+		t.Fatalf("second info id=%d", f.id)
+	}
+	mustStartReply(t, hu)
+	select {
+	case s := <-followed:
+		if s.IP != "192.168.3.1" || s.Port != 30515 {
+			t.Fatalf("%s:%d", s.IP, s.Port)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("did not re-dial the same address")
+	}
+	if st := mustFrame(t, hu); st.id != idConnect {
+		t.Fatalf("connect id=%d", st.id)
+	}
+	_ = hu.Close()
+	<-errCh
+}
+
 func TestDriveRejectsOtherSecurity(t *testing.T) {
 	hu, phone := net.Pipe()
 	defer hu.Close()
@@ -434,6 +489,52 @@ func TestDriveConnectStatusBeforeDial(t *testing.T) {
 	<-errCh
 }
 
+func TestPingsFollowTheVersionExchange(t *testing.T) {
+	old := pingEvery
+	pingEvery = 20 * time.Millisecond
+	defer func() { pingEvery = old }()
+
+	hu, phone := net.Pipe()
+	defer hu.Close()
+	defer phone.Close()
+	_ = hu.SetDeadline(time.Now().Add(3 * time.Second))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = Drive(ctx, phone, func(func() Setup) error { return nil }, nil, nil) }()
+
+	if _, err := hu.Write(liviVersion); err != nil {
+		t.Fatal(err)
+	}
+	if f := mustFrame(t, hu); f.id != idVersionR {
+		t.Fatalf("first frame id=%d", f.id)
+	}
+	for i := 0; i < 2; i++ {
+		f := mustFrame(t, hu)
+		var ping aapb.WifiPingRequest
+		if err := proto.Unmarshal(f.body, &ping); err != nil || f.id != idPing || ping.TimestampMs == nil || ping.GetTimestampMs() == 0 {
+			t.Fatalf("ping %d: id=%d body=%x err=%v", i, f.id, f.body, err)
+		}
+	}
+}
+
+func TestNoPingsWithoutAVersionRequest(t *testing.T) {
+	old := pingEvery
+	pingEvery = 20 * time.Millisecond
+	defer func() { pingEvery = old }()
+
+	hu, phone := net.Pipe()
+	defer hu.Close()
+	defer phone.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = Drive(ctx, phone, func(func() Setup) error { return nil }, nil, nil) }()
+
+	_ = hu.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	if _, err := readFrame(hu); err == nil {
+		t.Fatal("phone sent a frame before any version request")
+	}
+}
+
 func TestStatusRoundTrip(t *testing.T) {
 	for _, code := range []int32{0, -3, -11} {
 		got, ok := statusCode(statusBody(code))
@@ -458,4 +559,15 @@ func mustFrame(t *testing.T, r io.Reader) frame {
 		t.Fatal(err)
 	}
 	return f
+}
+
+func appendKeyVarint(b []byte, field int, v uint64) []byte {
+	b = binary.AppendUvarint(b, uint64(field)<<3)
+	return binary.AppendUvarint(b, v)
+}
+
+func appendKeyBytes(b []byte, field int, s string) []byte {
+	b = binary.AppendUvarint(b, uint64(field)<<3|2)
+	b = binary.AppendUvarint(b, uint64(len(s)))
+	return append(b, s...)
 }

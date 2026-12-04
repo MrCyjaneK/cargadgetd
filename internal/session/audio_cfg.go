@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"strings"
 
+	"google.golang.org/protobuf/proto"
+
+	"github.com/cargadgetd/cargadgetd/internal/aapb"
 	"github.com/cargadgetd/cargadgetd/internal/cfg"
 )
 
@@ -52,94 +55,47 @@ func formatAudioCfgs(cfgs []audioCfg) string {
 }
 
 func parseAudioConfig(ac []byte) audioCfg {
-	var c audioCfg
-	i := 0
-	for i < len(ac) {
-		tag, n := readVarint(ac[i:])
-		if n == 0 {
-			break
-		}
-		i += n
-		fn, wt := int(tag>>3), int(tag&7)
-		if wt != 0 {
-			break
-		}
-		v, n2 := readVarint(ac[i:])
-		i += n2
-		switch fn {
-		case 1:
-			c.Rate = int(v)
-		case 2:
-			c.Bits = int(v)
-		case 3:
-			c.Chans = int(v)
-		}
+	var c aapb.AudioConfiguration
+	if proto.Unmarshal(ac, &c) != nil {
+		return audioCfg{}
 	}
-	return c
+	return audioCfg{
+		Rate:  int(c.GetSamplingRateHz()),
+		Bits:  int(c.GetBitsPerSample()),
+		Chans: int(c.GetChannelCount()),
+	}
 }
 
 func parseMediaAudioType(media []byte) int {
-	i := 0
-	for i < len(media) {
-		tag, n := readVarint(media[i:])
-		if n == 0 {
-			break
-		}
-		i += n
-		fn, wt := int(tag>>3), int(tag&7)
-		if wt == 0 {
-			v, n2 := readVarint(media[i:])
-			i += n2
-			if fn == 2 {
-				return int(v)
-			}
-			continue
-		}
-		if wt != 2 {
-			break
-		}
-		l, n2 := readVarint(media[i:])
-		i += n2
-		i += int(l)
+	var sink aapb.MediaSinkService
+	if proto.Unmarshal(media, &sink) != nil {
+		return 0
 	}
-	return 0
+	return int(sink.GetAudioStreamType())
 }
 
 func parseMediaAudioConfigs(media []byte) []audioCfg {
+	var sink aapb.MediaSinkService
+	if proto.Unmarshal(media, &sink) != nil {
+		return nil
+	}
 	var out []audioCfg
-	i := 0
-	for i < len(media) {
-		tag, n := readVarint(media[i:])
-		if n == 0 {
-			break
+	for _, c := range sink.GetAudioConfigurations() {
+		got := audioCfg{
+			Rate:  int(c.GetSamplingRateHz()),
+			Bits:  int(c.GetBitsPerSample()),
+			Chans: int(c.GetChannelCount()),
 		}
-		i += n
-		fn, wt := int(tag>>3), int(tag&7)
-		if wt == 0 {
-			_, n2 := readVarint(media[i:])
-			i += n2
+		if got.Rate <= 0 {
 			continue
 		}
-		if wt != 2 {
-			break
+		if got.Bits < 1 {
+			got.Bits = 16
 		}
-		l, n2 := readVarint(media[i:])
-		i += n2
-		sub := media[i : i+int(l)]
-		i += int(l)
-		if fn != 3 {
-			continue
+		if got.Chans < 1 {
+			got.Chans = 1
 		}
-		c := parseAudioConfig(sub)
-		if c.Rate > 0 {
-			if c.Bits < 1 {
-				c.Bits = 16
-			}
-			if c.Chans < 1 {
-				c.Chans = 1
-			}
-			out = append(out, c)
-		}
+		out = append(out, got)
 	}
 	return out
 }

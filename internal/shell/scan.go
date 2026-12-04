@@ -1,9 +1,12 @@
 package shell
 
 import (
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 )
 
 // pluginOpener is OpenPlugin; tests swap it to assert Load does not block.
@@ -16,6 +19,42 @@ var (
 
 // PluginDir is the only place the host dlopens C ABI .so apps from.
 const PluginDir = "/usr/lib/cargadgetd/plugins"
+
+const shellLibPrefix = "libcargadgetd_shell_"
+
+func ListShellIDs(dir string) []string {
+	if dir == "" {
+		return nil
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var ids []string
+	for _, e := range ents {
+		if e.IsDir() {
+			continue
+		}
+		id, ok := shellIDFromBasename(e.Name())
+		if !ok {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func shellIDFromBasename(name string) (string, bool) {
+	if !strings.HasPrefix(name, shellLibPrefix) || !strings.HasSuffix(name, ".so") {
+		return "", false
+	}
+	id := strings.TrimSuffix(name[len(shellLibPrefix):], ".so")
+	if !validAppID(id) {
+		return "", false
+	}
+	return id, true
+}
 
 // ListPlugins returns libcargadgetd_app_<id>.so paths. Other .so files in the
 // directory (a bare music.so, a shell plugin) are not apps. The first
@@ -79,10 +118,18 @@ func Load(s *Shell, dirs []string) []string {
 	if len(jobs) == 0 && len(settings) == 0 {
 		return ids
 	}
+	total := len(settings) + len(jobs)
 	s.loadWG.Add(1)
 	go func() {
 		defer s.loadWG.Done()
+		n := 0
 		for _, path := range settings {
+			n++
+			id, err := appIDFromBasename(path)
+			if err != nil {
+				id = filepath.Base(path)
+			}
+			s.SetBoot(fmt.Sprintf("loading %s (%d/%d)", id, n, total))
 			if err := settingsOpener(path); err != nil {
 				log.Printf("shell: settings %s: %v", path, err)
 				continue
@@ -90,6 +137,8 @@ func Load(s *Shell, dirs []string) []string {
 			log.Printf("shell: settings %s", path)
 		}
 		for _, j := range jobs {
+			n++
+			s.SetBoot(fmt.Sprintf("loading %s (%d/%d)", j.id, n, total))
 			a, err := pluginOpener(j.path)
 			if err != nil {
 				log.Printf("shell: skip %s: %v", j.path, err)

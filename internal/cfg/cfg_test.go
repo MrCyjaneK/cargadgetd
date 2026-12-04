@@ -495,6 +495,31 @@ func TestSetKeyKeepsSiblingsAndReplacesBroken(t *testing.T) {
 	}
 }
 
+func TestIdentityBlankKeepsDefault(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "id.yaml")
+	body := "daemon:\n  phone_make_and_model: \"Pixel\"\n  head_unit_label: \" \"\n"
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := Default()
+	if err := applyFile(c, p); err != nil {
+		t.Fatal(err)
+	}
+	if c.Daemon.DiscoveryPhone() != "Pixel" {
+		t.Fatalf("phone %q", c.Daemon.DiscoveryPhone())
+	}
+	if c.Daemon.DiscoveryLabel() != "linux" {
+		t.Fatalf("label %q", c.Daemon.DiscoveryLabel())
+	}
+	blank := Default()
+	blank.Daemon.PhoneMakeAndModel = "  "
+	blank.Daemon.HeadUnitLabel = ""
+	if blank.Daemon.DiscoveryPhone() != "cargadgetd" || blank.Daemon.DiscoveryLabel() != "linux" {
+		t.Fatalf("blank phone %q label %q", blank.Daemon.DiscoveryPhone(), blank.Daemon.DiscoveryLabel())
+	}
+}
+
 func TestExpandPath(t *testing.T) {
 	if ExpandPath("  /tmp/x  ") != "/tmp/x" {
 		t.Fatal("trim")

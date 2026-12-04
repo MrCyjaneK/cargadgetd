@@ -1,5 +1,11 @@
 package session
 
+import (
+	"google.golang.org/protobuf/proto"
+
+	"github.com/cargadgetd/cargadgetd/internal/aapb"
+)
+
 // Touch is a parsed InputEvent touch.
 type Touch struct {
 	X, Y   uint32
@@ -16,57 +22,16 @@ func ParseTouch(msg []byte) (Touch, bool) {
 			body = msg[2:]
 		}
 	}
-	// InputEvent field 3 (TouchEvent) wire type 2
-	te, ok := protoBytesField(body, 3)
-	if !ok {
+	var rep aapb.InputReport
+	if proto.Unmarshal(body, &rep) != nil || rep.GetTouchscreenEvent() == nil {
 		return Touch{}, false
 	}
-	action, _ := protoVarintField(te, 3)
-	loc, ok := protoBytesField(te, 1)
-	if !ok {
+	te := rep.GetTouchscreenEvent()
+	if len(te.GetPointers()) == 0 {
 		return Touch{}, false
 	}
-	x, _ := protoVarintField(loc, 1)
-	y, _ := protoVarintField(loc, 2)
-	return Touch{X: uint32(x), Y: uint32(y), Action: int(action)}, true
-}
-
-func protoBytesFields(b []byte, field int) [][]byte {
-	var out [][]byte
-	i := 0
-	for i < len(b) {
-		tag, n := readVarint(b[i:])
-		if n == 0 {
-			break
-		}
-		i += n
-		fn, wt := int(tag>>3), int(tag&7)
-		if wt == 0 {
-			_, n2 := readVarint(b[i:])
-			if n2 == 0 {
-				break
-			}
-			i += n2
-			continue
-		}
-		if wt != 2 {
-			break
-		}
-		l, n2 := readVarint(b[i:])
-		if n2 == 0 {
-			break
-		}
-		i += n2
-		if i+int(l) > len(b) {
-			break
-		}
-		sub := b[i : i+int(l)]
-		i += int(l)
-		if fn == field {
-			out = append(out, sub)
-		}
-	}
-	return out
+	p := te.GetPointers()[0]
+	return Touch{X: p.GetX(), Y: p.GetY(), Action: int(te.GetAction())}, true
 }
 
 func protoBytesField(b []byte, field int) ([]byte, bool) {

@@ -34,6 +34,8 @@ type Shell struct {
 
 	shellID  string
 	shellErr string // OpenShell failure; latched until a later open works
+	boot     string
+	bootOn   bool
 	plug     shellSurface
 	ready    atomic.Bool
 
@@ -61,6 +63,7 @@ type Shell struct {
 	pendingKeys      []keyEv
 	pendingShellKeys []keyEv
 	pendingShellGPS  []shellGPSEv
+	pendingAttn      []attnReq
 
 	gpsSrc   gps.Source
 	gpsStop  chan struct{}
@@ -140,6 +143,7 @@ type shellSurface interface {
 	touch(x, y, action int)
 	huinput(event string, pressed int)
 	stop()
+	attention(id string, kind int) bool
 }
 
 func New(w, h, audioRate, audioChans int) *Shell {
@@ -224,6 +228,7 @@ func (s *Shell) OpenShell(dir, id string) error {
 	if done == nil {
 		return fmt.Errorf("shell: draw loop already started")
 	}
+	s.bindAttention()
 	log.Printf("shell: %s (%s)", id, path)
 	go func() {
 		defer close(done)
@@ -234,6 +239,41 @@ func (s *Shell) OpenShell(dir, id string) error {
 		s.drawLoop(plug)
 	}()
 	return nil
+}
+
+type attnReq struct {
+	id   string
+	kind int
+}
+
+func (s *Shell) bindAttention() {
+	SetAttentionHandler(func(id string, kind int) {
+		s.noteAttention(id, kind)
+	})
+}
+
+func (s *Shell) noteAttention(id string, kind int) {
+	s.mu.Lock()
+	s.pendingAttn = append(s.pendingAttn, attnReq{id: id, kind: kind})
+	if len(s.pendingAttn) > 32 {
+		s.pendingAttn = s.pendingAttn[len(s.pendingAttn)-32:]
+	}
+	s.mu.Unlock()
+}
+
+func (s *Shell) fireAttention(plug shellSurface) {
+	if plug == nil {
+		return
+	}
+	s.mu.Lock()
+	evs := s.pendingAttn
+	s.pendingAttn = nil
+	s.mu.Unlock()
+	for _, ev := range evs {
+		if !plug.attention(ev.id, ev.kind) {
+			log.Printf("attention %s %d dropped: shell has no attention symbol", ev.id, ev.kind)
+		}
+	}
 }
 
 // armDrawLocked prepares the off-tick draw loop. Caller holds s.mu.
@@ -485,10 +525,34 @@ func (s *Shell) showNote(title, body string, icon *image.RGBA) {
 	}
 }
 
+func (s *Shell) SetBoot(line string) {
+	s.mu.Lock()
+	s.boot = line
+	s.bootOn = true
+	s.mu.Unlock()
+}
+
+func (s *Shell) ClearBoot() {
+	s.mu.Lock()
+	s.boot = ""
+	s.bootOn = false
+	s.mu.Unlock()
+}
+
+func (s *Shell) bootLine() (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.bootOn {
+		return "", false
+	}
+	return s.boot, true
+}
+
 // Draw delivers queued keys to apps and paints dst without waiting on the
-// shell plugin. Until shell_init returns, the frame is black with "init - <id>".
-// A shell that failed to open is an error line. A plug.draw that is still
-// running after dropFrames encode ticks is the not-responding line.
+// shell plugin. A boot line, while set, is black with that text. Until
+// shell_init returns, the frame is black with "init - <id>". A shell that
+// failed to open is an error line. A plug.draw that is still running after
+// dropFrames encode ticks is the not-responding line.
 func (s *Shell) Draw(dst *image.RGBA, now time.Time) {
 	keys := s.takeKeys()
 	for _, k := range keys {
@@ -499,6 +563,10 @@ func (s *Shell) Draw(dst *image.RGBA, now time.Time) {
 	}
 	s.flushGPS()
 	if dst == nil || dst.Bounds().Empty() {
+		return
+	}
+	if line, ok := s.bootLine(); ok {
+		drawBootLine(dst, line)
 		return
 	}
 	s.mu.Lock()
@@ -610,6 +678,7 @@ func (s *Shell) paintPlug(plug shellSurface, buf *image.RGBA) {
 		plug.huinput(k.name, k.pressed)
 	}
 	s.deliverShellGPS(plug)
+	s.fireAttention(plug)
 	s.mu.Lock()
 	at := s.drawAt
 	s.mu.Unlock()
@@ -723,9 +792,16 @@ func drawInitPlaceholder(dst *image.RGBA, id string) {
 	if id == "" {
 		id = "basic"
 	}
+	drawBootLine(dst, "init - "+id)
+}
+
+func drawBootLine(dst *image.RGBA, line string) {
 	b := dst.Bounds()
 	draw.Draw(dst, b, &image.Uniform{C: color.RGBA{A: 0xff}}, image.Point{}, draw.Src)
-	livevid.DrawString(dst, "init - "+id, b.Dx()/2, b.Dy()/2, 2, color.RGBA{R: 0xe8, G: 0xee, B: 0xf4, A: 0xff}, true)
+	if line == "" {
+		return
+	}
+	livevid.DrawString(dst, line, b.Dx()/2, b.Dy()/2, 2, color.RGBA{R: 0xe8, G: 0xee, B: 0xf4, A: 0xff}, true)
 }
 
 func drawShellError(dst *image.RGBA, id, why string) {

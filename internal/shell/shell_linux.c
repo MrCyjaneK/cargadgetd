@@ -26,6 +26,7 @@ struct cg_shell_syms {
 	void (*gps_fix)(int, double, double, double, int, int, int, double, const char *);
 	void (*gps_sat)(int, const char *, const char *, const char *, const char *, const char *);
 	void (*stop)(void);
+	void (*attention)(const char *, int);
 };
 
 static void *shell_dlsym(void *h, const char *id, const char *method)
@@ -70,6 +71,7 @@ struct cg_shell_syms *cg_shell_load(void *h, const char *id, char **err)
 	out->gps_fix = (void (*)(int, double, double, double, int, int, int, double, const char *))shell_dlsym(h, id, "gps_fix");
 	out->gps_sat = (void (*)(int, const char *, const char *, const char *, const char *, const char *))shell_dlsym(h, id, "gps_sat");
 	out->stop = (void (*)(void))shell_dlsym(h, id, "stop");
+	out->attention = (void (*)(const char *, int))shell_dlsym(h, id, "attention");
 	return out;
 }
 
@@ -134,4 +136,12 @@ void cg_shell_stop(struct cg_shell_syms *s)
 {
 	if (s && s->stop)
 		s->stop();
+}
+
+int cg_shell_attention(struct cg_shell_syms *s, const char *app_id, int kind)
+{
+	if (!s || !s->attention)
+		return 0;
+	s->attention(app_id ? app_id : "", kind);
+	return 1;
 }

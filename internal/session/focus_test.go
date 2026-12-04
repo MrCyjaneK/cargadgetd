@@ -21,6 +21,9 @@ func TestVideoFocusProjectedNoInputKeepsStreaming(t *testing.T) {
 		t.Fatal("focus=1 should release the video loop")
 	}
 	start := recvStartInd(t, m)
+	if !m.ConsumeForceVideoIDR() {
+		t.Fatal("first projected grant should request one IDR")
+	}
 
 	// DHU sends this while the projection stays up (input focus elsewhere).
 	// Pausing here reopened Codec2 on every return to focus=1.
@@ -60,6 +63,65 @@ func TestVideoFocusProjectedNoInputKeepsStreaming(t *testing.T) {
 	again := recvStartInd(t, m)
 	if string(again) != string(start) {
 		t.Fatalf("resume StartInd %x, first was %x", again, start)
+	}
+	if !m.ConsumeForceVideoIDR() {
+		t.Fatal("return from native should request one IDR")
+	}
+}
+
+func TestAllowVideoThenProjectedFocusRestarts(t *testing.T) {
+	m := NewMD(nil, nil, log.New(io.Discard, "", 0))
+	m.AllowVideo()
+	recvStartInd(t, m)
+	if m.ConsumeForceVideoIDR() {
+		t.Fatal("blind start must not request an IDR; the first projected grant does")
+	}
+
+	// Fiat logo tap: projected after the 8s timeout already started the stream.
+	if err := m.onVideoFocus(ChanVideo, []byte{0x08, 0x01, 0x10, 0x01}); err != nil {
+		t.Fatal(err)
+	}
+	if !m.VideoStreaming() {
+		t.Fatal("projected grant should keep video streaming")
+	}
+	recvStartInd(t, m)
+	if !m.ConsumeForceVideoIDR() {
+		t.Fatal("first projected grant after a blind start should request one IDR")
+	}
+
+	if err := m.onVideoFocus(ChanVideo, []byte{0x08, 0x01, 0x10, 0x01}); err != nil {
+		t.Fatal(err)
+	}
+	if msg, ok := tryRecv(m); ok {
+		t.Fatalf("repeat projected grant enqueued %x", msg.payload)
+	}
+	if m.ConsumeForceVideoIDR() {
+		t.Fatal("repeat projected grant should not request an IDR")
+	}
+}
+
+func TestNativeThenProjectedRequestsIDR(t *testing.T) {
+	m := NewMD(nil, nil, log.New(io.Discard, "", 0))
+	// Both indications are handled before any encode iteration, as in LIVI's
+	// 60ms keyframe cycle. The IDR request must survive that.
+	if err := m.onVideoFocus(ChanVideo, []byte{0x08, 0x02, 0x10, 0x00}); err != nil {
+		t.Fatal(err)
+	}
+	if m.VideoStreaming() {
+		t.Fatal("native should pause video")
+	}
+	if err := m.onVideoFocus(ChanVideo, []byte{0x08, 0x01, 0x10, 0x01}); err != nil {
+		t.Fatal(err)
+	}
+	if !m.VideoStreaming() {
+		t.Fatal("projected should resume video")
+	}
+	recvStartInd(t, m)
+	if !m.ConsumeForceVideoIDR() {
+		t.Fatal("native then projected should request one IDR")
+	}
+	if m.ConsumeForceVideoIDR() {
+		t.Fatal("IDR request is one-shot")
 	}
 }
 

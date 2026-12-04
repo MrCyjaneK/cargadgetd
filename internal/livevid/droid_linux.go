@@ -831,10 +831,20 @@ func (e *droidEnc) release(slot int) {
 	}
 }
 
-// Encode submits img and returns an access unit from droidPipe frames ago.
-// The first droidPipe calls return (nil, nil) while those frames stay in
-// the codec. Callers skip an empty slice.
+// Encode submits img and returns one access unit. The codec holds
+// droidPipe frames before it produces output, so a fresh encoder submits
+// that many copies of img in this call and then waits for the picture.
+// Returning nothing here held the only USB video credit across a focus
+// return, and the head unit left before any frame was written.
 func (e *droidEnc) Encode(img *image.RGBA) ([]byte, error) {
+	au, err := e.push(img)
+	for i := 0; i < droidPipe && err == nil && len(au) == 0; i++ {
+		au, err = e.push(img)
+	}
+	return au, err
+}
+
+func (e *droidEnc) push(img *image.RGBA) ([]byte, error) {
 	split := OnPhase != nil
 	e.drainSlots()
 	slot, err := e.acquire()

@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/cargadgetd/cargadgetd/internal/cfg"
+)
 
 func TestEffectiveListen(t *testing.T) {
 	if got := effectiveListen("ffs:///dev/usb-ffs/aa", "usb"); got != "ffs:///dev/usb-ffs/aa" {
@@ -26,5 +30,17 @@ func TestEffectiveListen(t *testing.T) {
 	}
 	if got := effectiveListen("ffs:///dev/usb-ffs/aa", "wpp"); got != "tcp://127.0.0.1:5277" {
 		t.Fatalf("wpp ffs: %s", got)
+	}
+}
+
+func TestExitAfterSession(t *testing.T) {
+	if !exitAfterSession(cfg.TransportWireless, true) {
+		t.Fatal("wireless discovered")
+	}
+	if exitAfterSession(cfg.TransportWireless, false) {
+		t.Fatal("wireless before discovery")
+	}
+	if exitAfterSession(cfg.TransportUSB, true) || exitAfterSession(cfg.TransportWPP, true) {
+		t.Fatal("other transports")
 	}
 }

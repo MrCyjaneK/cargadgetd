@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"strings"
 
+	"google.golang.org/protobuf/proto"
+
+	"github.com/cargadgetd/cargadgetd/internal/aapb"
 	"github.com/cargadgetd/cargadgetd/internal/cfg"
 )
 
@@ -83,194 +86,93 @@ func (m *MD) TouchSize() (w, h int) {
 }
 
 func parseVideoConfig(vc []byte) videoCfg {
-	var c videoCfg
-	i := 0
-	for i < len(vc) {
-		tag, n := readVarint(vc[i:])
-		if n == 0 {
-			break
-		}
-		i += n
-		fn, wt := int(tag>>3), int(tag&7)
-		if wt == 0 {
-			v, n2 := readVarint(vc[i:])
-			i += n2
-			switch fn {
-			case 1:
-				c.W, c.H = videoSizeForEnum(int(v))
-			case 3:
-				c.MarginW = int(v)
-			case 4:
-				c.MarginH = int(v)
-			}
-			continue
-		}
-		if wt == 2 {
-			l, n2 := readVarint(vc[i:])
-			i += n2
-			i += int(l)
-			continue
-		}
-		break
+	var c aapb.VideoConfiguration
+	if proto.Unmarshal(vc, &c) != nil {
+		return videoCfg{}
 	}
-	return c
+	w, h := videoSizeForEnum(int(c.GetCodecResolution()))
+	return videoCfg{W: w, H: h, MarginW: int(c.GetMarginWidth()), MarginH: int(c.GetMarginHeight())}
 }
 
 func parseMediaVideoConfigs(media []byte) []videoCfg {
+	var sink aapb.MediaSinkService
+	if proto.Unmarshal(media, &sink) != nil {
+		return nil
+	}
 	var out []videoCfg
-	i := 0
-	for i < len(media) {
-		tag, n := readVarint(media[i:])
-		if n == 0 {
-			break
-		}
-		i += n
-		fn, wt := int(tag>>3), int(tag&7)
-		if wt == 0 {
-			_, n2 := readVarint(media[i:])
-			i += n2
+	for _, c := range sink.GetVideoConfigurations() {
+		w, h := videoSizeForEnum(int(c.GetCodecResolution()))
+		if w <= 0 || h <= 0 {
 			continue
 		}
-		if wt != 2 {
-			break
-		}
-		l, n2 := readVarint(media[i:])
-		i += n2
-		sub := media[i : i+int(l)]
-		i += int(l)
-		if fn != 4 {
-			continue
-		}
-		c := parseVideoConfig(sub)
-		if c.W > 0 && c.H > 0 {
-			out = append(out, c)
-		}
+		out = append(out, videoCfg{W: w, H: h, MarginW: int(c.GetMarginWidth()), MarginH: int(c.GetMarginHeight())})
 	}
 	return out
 }
 
-func lengthField(b []byte, field int) []byte {
-	i := 0
-	for i < len(b) {
-		tag, n := readVarint(b[i:])
-		if n == 0 {
-			return nil
-		}
-		i += n
-		fn, wt := int(tag>>3), int(tag&7)
-		if wt == 0 {
-			_, n2 := readVarint(b[i:])
-			i += n2
-			continue
-		}
-		if wt != 2 {
-			return nil
-		}
-		l, n2 := readVarint(b[i:])
-		i += n2
-		if i+int(l) > len(b) {
-			return nil
-		}
-		sub := b[i : i+int(l)]
-		i += int(l)
-		if fn == field {
-			return sub
-		}
-	}
-	return nil
-}
-
-func parseTouchConfig(tc []byte) (w, h int) {
-	i := 0
-	for i < len(tc) {
-		tag, n := readVarint(tc[i:])
-		if n == 0 {
-			break
-		}
-		i += n
-		fn, wt := int(tag>>3), int(tag&7)
-		if wt != 0 {
-			if wt == 2 {
-				l, n2 := readVarint(tc[i:])
-				i += n2
-				i += int(l)
-				continue
-			}
-			break
-		}
-		v, n2 := readVarint(tc[i:])
-		i += n2
-		switch fn {
-		case 1:
-			w = int(v)
-		case 2:
-			h = int(v)
-		}
-	}
-	return w, h
-}
-
 func parseInputScreenSize(ch []byte) (w, h int) {
-	// Channel.input_channel = 4 → InputChannel.screen_config = 2 → width/height.
-	// Some HUs wrap TouchConfig in TouchScreen { config = 1 }.
-	if in := lengthField(ch, 4); len(in) > 0 {
-		if w, h = parseTouchConfigNested(lengthField(in, 2)); w > 0 && h > 0 {
-			return w, h
-		}
-		if w, h = parseTouchConfigNested(in); w > 0 && h > 0 {
+	for _, raw := range inputBodies(ch) {
+		if w, h = screenFromInput(raw); w > 0 && h > 0 {
 			return w, h
 		}
 	}
-	if w, h = parseTouchConfigNested(lengthField(ch, 2)); w > 0 && h > 0 {
-		return w, h
-	}
-	return parseTouchConfigNested(ch)
+	return 0, 0
 }
 
-func parseTouchConfigNested(b []byte) (w, h int) {
-	if w, h = parseTouchConfig(b); w > 0 && h > 0 {
-		return w, h
+func inputBodies(ch []byte) [][]byte {
+	var svc aapb.RawService
+	if proto.Unmarshal(ch, &svc) == nil {
+		if in, ok := rawField(&svc, "input_source"); ok && len(in) > 0 {
+			return [][]byte{in}
+		}
 	}
-	return parseTouchConfig(lengthField(b, 1))
+	return [][]byte{ch}
+}
+
+func screenFromInput(raw []byte) (int, int) {
+	var modern aapb.InputSourceService
+	_ = proto.Unmarshal(raw, &modern)
+	for _, s := range modern.GetTouchscreens() {
+		if s.GetWidth() > 0 && s.GetHeight() > 0 {
+			return int(s.GetWidth()), int(s.GetHeight())
+		}
+	}
+	var legacy aapb.InputSourceLegacy
+	_ = proto.Unmarshal(raw, &legacy)
+	for _, s := range legacy.GetTouchscreens() {
+		cfg := s.GetConfig()
+		if cfg.GetWidth() > 0 && cfg.GetHeight() > 0 {
+			return int(cfg.GetWidth()), int(cfg.GetHeight())
+		}
+	}
+	var screen aapb.Touchscreen
+	_ = proto.Unmarshal(raw, &screen)
+	if screen.GetWidth() > 0 && screen.GetHeight() > 0 {
+		return int(screen.GetWidth()), int(screen.GetHeight())
+	}
+	var wrap aapb.TouchscreenLegacy
+	_ = proto.Unmarshal(raw, &wrap)
+	if cfg := wrap.GetConfig(); cfg.GetWidth() > 0 && cfg.GetHeight() > 0 {
+		return int(cfg.GetWidth()), int(cfg.GetHeight())
+	}
+	return 0, 0
 }
 
 func parseInputButtons(ch []byte) []int {
-	in := lengthField(ch, 4)
-	if len(in) == 0 {
-		in = ch
+	raw := ch
+	var svc aapb.RawService
+	if proto.Unmarshal(ch, &svc) == nil {
+		if in, ok := rawField(&svc, "input_source"); ok && len(in) > 0 {
+			raw = in
+		}
+	}
+	var src aapb.InputSourceService
+	if proto.Unmarshal(raw, &src) != nil {
+		return nil
 	}
 	var out []int
-	i := 0
-	for i < len(in) {
-		tag, n := readVarint(in[i:])
-		if n == 0 {
-			break
-		}
-		i += n
-		fn, wt := int(tag>>3), int(tag&7)
-		if wt == 0 {
-			v, n2 := readVarint(in[i:])
-			i += n2
-			if fn == 1 {
-				out = append(out, int(v))
-			}
-			continue
-		}
-		if wt != 2 {
-			break
-		}
-		l, n2 := readVarint(in[i:])
-		i += n2
-		if i+int(l) > len(in) {
-			break
-		}
-		sub := in[i : i+int(l)]
-		i += int(l)
-		// DHU packs available_buttons as a length-delimited blob of varints
-		// (proto packed repeated), not as repeated field-1 varints.
-		if fn == 1 {
-			out = append(out, parsePackedVarints(sub)...)
-		}
+	for _, c := range src.GetSupportedKeycodes() {
+		out = append(out, int(c))
 	}
 	return out
 }

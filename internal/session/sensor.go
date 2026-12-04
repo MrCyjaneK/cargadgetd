@@ -3,80 +3,19 @@ package session
 import (
 	"fmt"
 	"strings"
-)
 
-// GAL SensorType (AACS Sensor.proto).
-const (
-	SensorLocation      = 1
-	SensorCompass       = 2
-	SensorCarSpeed      = 3
-	SensorRpm           = 4
-	SensorOdometer      = 5
-	SensorFuelLevel     = 6
-	SensorParkingBrake  = 7
-	SensorGear          = 8
-	SensorDiagnostics   = 9
-	SensorNightData     = 10
-	SensorEnvironment   = 11
-	SensorHVAC          = 12
-	SensorDrivingStatus = 13
-	SensorDeadReckoning = 14
-	SensorPassenger     = 15
-	SensorDoor          = 16
-	SensorLight         = 17
-	SensorTire          = 18
-	SensorAccel         = 19
-	SensorGyro          = 20
-	SensorGPS           = 21
+	"google.golang.org/protobuf/proto"
+
+	"github.com/cargadgetd/cargadgetd/internal/aapb"
+	"github.com/cargadgetd/cargadgetd/internal/frame"
 )
 
 func sensorTypeName(t int) string {
-	switch t {
-	case SensorLocation:
-		return "Location"
-	case SensorCompass:
-		return "Compass"
-	case SensorCarSpeed:
-		return "CarSpeed"
-	case SensorRpm:
-		return "Rpm"
-	case SensorOdometer:
-		return "Odometer"
-	case SensorFuelLevel:
-		return "FuelLevel"
-	case SensorParkingBrake:
-		return "ParkingBrake"
-	case SensorGear:
-		return "Gear"
-	case SensorDiagnostics:
-		return "Diagnostics"
-	case SensorNightData:
-		return "NightData"
-	case SensorEnvironment:
-		return "Environment"
-	case SensorHVAC:
-		return "HVAC"
-	case SensorDrivingStatus:
-		return "DrivingStatus"
-	case SensorDeadReckoning:
-		return "DeadReckoning"
-	case SensorPassenger:
-		return "Passenger"
-	case SensorDoor:
-		return "Door"
-	case SensorLight:
-		return "Light"
-	case SensorTire:
-		return "Tire"
-	case SensorAccel:
-		return "Accel"
-	case SensorGyro:
-		return "Gyro"
-	case SensorGPS:
-		return "GPS"
-	default:
+	name, ok := aapb.SensorType_name[int32(t)]
+	if !ok || t == int(aapb.SensorType_SENSOR_NONE) {
 		return fmt.Sprintf("type=%d", t)
 	}
+	return name
 }
 
 func sensorBatchFieldName(fn int) string {
@@ -126,12 +65,15 @@ func drivingStatusName(v int) string {
 	return strings.Join(parts, "|")
 }
 
-// parseSensorTypes reads SensorChannel from a Channel blob (field 2).
-// Accepts repeated int32 sensors=1 and nested Sensor { type=1 }.
+// parseSensorTypes reads the sensor service from a channel blob.
+// Head units send either repeated Sensor messages or a packed list of types.
 func parseSensorTypes(ch []byte) []int {
-	sc := lengthField(ch, 2)
-	if len(sc) == 0 {
-		sc = ch
+	sc := ch
+	var raw aapb.RawService
+	if proto.Unmarshal(ch, &raw) == nil {
+		if body, ok := rawField(&raw, "sensor_source"); ok && len(body) > 0 {
+			sc = body
+		}
 	}
 	var out []int
 	seen := map[int]bool{}
@@ -142,131 +84,114 @@ func parseSensorTypes(ch []byte) []int {
 		seen[t] = true
 		out = append(out, t)
 	}
-	i := 0
-	for i < len(sc) {
-		tag, n := readVarint(sc[i:])
-		if n == 0 {
-			break
+	var nested aapb.SensorSourceService
+	if proto.Unmarshal(sc, &nested) == nil && len(nested.GetSupportedSensors()) > 0 {
+		for _, s := range nested.GetSupportedSensors() {
+			add(int(s.GetSensorType()))
 		}
-		i += n
-		fn, wt := int(tag>>3), int(tag&7)
-		if wt == 0 {
-			v, n2 := readVarint(sc[i:])
-			i += n2
-			if fn == 1 {
-				add(int(v))
-			}
-			continue
-		}
-		if wt != 2 {
-			break
-		}
-		l, n2 := readVarint(sc[i:])
-		i += n2
-		if i+int(l) > len(sc) {
-			break
-		}
-		sub := sc[i : i+int(l)]
-		i += int(l)
-		if fn == 1 {
-			if t, ok := protoVarintField(sub, 1); ok {
-				add(int(t))
-			}
+		return out
+	}
+	var list aapb.SensorTypeList
+	if proto.Unmarshal(sc, &list) == nil {
+		for _, t := range list.GetSensorTypes() {
+			add(int(t))
 		}
 	}
 	return out
-}
-
-func formatProtoInner(b []byte) string {
-	var parts []string
-	i := 0
-	for i < len(b) {
-		tag, n := readVarint(b[i:])
-		if n == 0 {
-			break
-		}
-		i += n
-		fn, wt := int(tag>>3), int(tag&7)
-		if wt == 0 {
-			v, n2 := readVarint(b[i:])
-			i += n2
-			if fn == 1 {
-				parts = append(parts, fmt.Sprintf("%d", v))
-			} else {
-				parts = append(parts, fmt.Sprintf("f%d=%d", fn, v))
-			}
-			continue
-		}
-		if wt != 2 {
-			break
-		}
-		l, n2 := readVarint(b[i:])
-		i += n2
-		if i+int(l) > len(b) {
-			break
-		}
-		sub := b[i : i+int(l)]
-		i += int(l)
-		parts = append(parts, fmt.Sprintf("f%d=%x", fn, sub))
-	}
-	if len(parts) == 0 && len(b) > 0 {
-		return fmt.Sprintf("%x", b)
-	}
-	return strings.Join(parts, ",")
 }
 
 func formatSensorBatch(b []byte) string {
 	if len(b) == 0 {
 		return "(empty)"
 	}
-	var parts []string
-	i := 0
-	for i < len(b) {
-		tag, n := readVarint(b[i:])
-		if n == 0 {
-			break
-		}
-		i += n
-		fn, wt := int(tag>>3), int(tag&7)
-		name := sensorBatchFieldName(fn)
-		if wt == 0 {
-			v, n2 := readVarint(b[i:])
-			i += n2
-			if fn == SensorDrivingStatus {
-				parts = append(parts, fmt.Sprintf("%s=%s", name, drivingStatusName(int(v))))
-			} else {
-				parts = append(parts, fmt.Sprintf("%s=%d", name, v))
-			}
-			continue
-		}
-		if wt != 2 {
-			break
-		}
-		l, n2 := readVarint(b[i:])
-		i += n2
-		if i+int(l) > len(b) {
-			break
-		}
-		sub := b[i : i+int(l)]
-		i += int(l)
-		inner := formatProtoInner(sub)
-		if fn == SensorDrivingStatus {
-			if v, ok := protoVarintField(sub, 1); ok {
-				inner = drivingStatusName(int(v))
-			}
-		} else if fn == SensorNightData {
-			if v, ok := protoVarintField(sub, 1); ok {
-				if v != 0 {
-					inner = "night"
-				} else {
-					inner = "day"
-				}
-			}
-		}
-		parts = append(parts, fmt.Sprintf("%s=%s", name, inner))
+	var batch aapb.SensorBatch
+	if proto.Unmarshal(b, &batch) != nil {
+		return fmt.Sprintf("%x", b)
 	}
+	var parts []string
+	addVals := func(fn int, vals []*aapb.SensorValue) {
+		for _, v := range vals {
+			inner := "0"
+			if v != nil && v.Value != nil {
+				inner = fmt.Sprintf("%d", v.GetValue())
+			}
+			parts = append(parts, fmt.Sprintf("%s=%s", sensorBatchFieldName(fn), inner))
+		}
+	}
+	addVals(int(aapb.SensorType_SENSOR_LOCATION), batch.GetLocations())
+	addVals(int(aapb.SensorType_SENSOR_COMPASS), batch.GetCompassOrientations())
+	addVals(int(aapb.SensorType_SENSOR_CAR_SPEED), batch.GetSpeeds())
+	addVals(int(aapb.SensorType_SENSOR_RPM), batch.GetEngineRpms())
+	addVals(int(aapb.SensorType_SENSOR_ODOMETER), batch.GetOdometers())
+	addVals(int(aapb.SensorType_SENSOR_FUEL_LEVEL), batch.GetFuelLevels())
+	addVals(int(aapb.SensorType_SENSOR_PARKING_BRAKE), batch.GetParkingBrakes())
+	addVals(int(aapb.SensorType_SENSOR_GEAR), batch.GetGears())
+	addVals(int(aapb.SensorType_SENSOR_DIAGNOSTICS), batch.GetObdDiagnosticCodes())
+	for _, n := range batch.GetNightModeData() {
+		inner := "day"
+		if n.GetNightMode() {
+			inner = "night"
+		}
+		parts = append(parts, "NightData="+inner)
+	}
+	addVals(int(aapb.SensorType_SENSOR_ENVIRONMENT), batch.GetEnvironmentConditions())
+	addVals(int(aapb.SensorType_SENSOR_HVAC), batch.GetHvacTemperatures())
+	for _, d := range batch.GetDrivingStatuses() {
+		parts = append(parts, "DrivingStatus="+drivingStatusName(int(d.GetRestrictions())))
+	}
+	addVals(int(aapb.SensorType_SENSOR_DEAD_RECKONING), batch.GetDeadReckonings())
+	addVals(int(aapb.SensorType_SENSOR_PASSENGER), batch.GetPassengerPresences())
+	addVals(int(aapb.SensorType_SENSOR_DOOR), batch.GetDoorStates())
+	addVals(int(aapb.SensorType_SENSOR_LIGHT), batch.GetLightStates())
+	addVals(int(aapb.SensorType_SENSOR_TIRE), batch.GetTirePressures())
+	addVals(int(aapb.SensorType_SENSOR_ACCEL), batch.GetAccelerations())
+	addVals(int(aapb.SensorType_SENSOR_GYRO), batch.GetRotationRates())
+	addVals(int(aapb.SensorType_SENSOR_GPS), batch.GetGpsSatellites())
 	if len(parts) == 0 {
 		return fmt.Sprintf("%x", b)
 	}
 	return strings.Join(parts, " ")
+}
+
+func (m *MD) logSensorOpen(channel uint8, types []int) {
+	m.log.Printf("sensor channel open ch=%d types=%s - wait for HU events (no StartRequest)", channel, formatSensorTypes(types))
+}
+
+func (m *MD) handleSensor(channel uint8, msgType uint16, body []byte) bool {
+	switch msgType {
+	case SensorStartRequest:
+		var req aapb.SensorRequest
+		_ = proto.Unmarshal(body, &req)
+		st := int(req.GetSensorType())
+		m.log.Printf("sensor session open ch=%d type=%d (%s) body=%x - ACK only (MD does not send SensorEvent)",
+			channel, st, sensorTypeName(st), body)
+		m.capturef("SENSOR_START_REQ", "ch=%d type=%d (%s) body=%x", channel, st, sensorTypeName(st), body)
+		status := int32(0)
+		resp := frame.PutU16(nil, SensorStartResponse)
+		resp = append(resp, marshalProto(&aapb.SensorStatus{Status: &status})...)
+		m.enqueueSensor(channel, frame.FlagBulk|frame.FlagEncrypted, resp)
+		return true
+	case SensorStartResponse:
+		var ack aapb.SensorStatus
+		_ = proto.Unmarshal(body, &ack)
+		st := int(ack.GetStatus())
+		m.log.Printf("sensor start response ch=%d status=%d body=%x", channel, st, body)
+		m.capturef("SENSOR_START_RESP", "ch=%d status=%d body=%x", channel, st, body)
+		return true
+	case SensorEvent:
+		m.log.Printf("sensor event ch=%d %s body=%x", channel, formatSensorBatch(body), body)
+		m.capturef("SENSOR", "ch=%d %s body=%x", channel, formatSensorBatch(body), body)
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *MD) enqueueSensor(channel, flags uint8, payload []byte) {
+	msg := outMsg{channel: channel, flags: flags, payload: append([]byte{}, payload...)}
+	select {
+	case m.ctrlQ <- msg:
+	default:
+		m.log.Printf("send queue full; dropping sensor ch=%d len=%d", channel, len(payload))
+	}
 }

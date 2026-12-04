@@ -38,7 +38,18 @@ type Daemon struct {
 	Listen    string
 	Control   string
 	Certs     string
-	Debug bool
+	Debug     bool
+
+	PhoneMakeAndModel string
+	HeadUnitLabel     string
+}
+
+func (d Daemon) DiscoveryPhone() string {
+	return identityOr(d.PhoneMakeAndModel, "cargadgetd")
+}
+
+func (d Daemon) DiscoveryLabel() string {
+	return identityOr(d.HeadUnitLabel, "linux")
 }
 
 type Video struct {
@@ -116,10 +127,12 @@ var (
 func Default() *Config {
 	return &Config{
 		Daemon: Daemon{
-			Transport: TransportUSB,
-			Listen:    "ffs:///dev/usb-ffs/aa",
-			Control:   "tcp://127.0.0.1:9277",
-			Certs:     "~/.local/share/cargadgetd/certs",
+			Transport:         TransportUSB,
+			Listen:            "ffs:///dev/usb-ffs/aa",
+			Control:           "tcp://127.0.0.1:9277",
+			Certs:             "~/.local/share/cargadgetd/certs",
+			PhoneMakeAndModel: "cargadgetd",
+			HeadUnitLabel:     "linux",
 		},
 		Video: Video{
 			Encoder:     "droidmedia",

@@ -7,6 +7,7 @@ import (
 
 	"github.com/cargadgetd/cargadgetd/internal/cfg"
 	"github.com/cargadgetd/cargadgetd/internal/rgh"
+	"github.com/cargadgetd/cargadgetd/internal/shell"
 	"github.com/cargadgetd/cargadgetd/internal/videoenc"
 	"gopkg.in/yaml.v3"
 )
@@ -49,6 +50,8 @@ type coreState struct {
 	certs      string
 	gadgetPath string
 	gadgetBin  string
+	phone      string
+	headUnit   string
 }
 
 func gpsLabel(id string) string {
@@ -76,6 +79,8 @@ func loadCore() coreState {
 		certs:      rgh.ConfigDefault,
 		gadgetPath: "/sys/kernel/config/usb_gadget/aa",
 		gadgetBin:  "/usr/share/cargadgetd/bin/cargadgetd-gadget",
+		phone:      "cargadgetd",
+		headUnit:   "linux",
 	}
 	for _, p := range configPaths() {
 		applyCore(p, &st)
@@ -89,6 +94,37 @@ func loadCore() coreState {
 	return st
 }
 
+var shellPluginDir = shell.PluginDir
+
+func shellEnums() string {
+	ids := installedShells()
+	if len(ids) == 0 {
+		return "error"
+	}
+	return strings.Join(ids, ",")
+}
+
+func installedShells() []string {
+	return shell.ListShellIDs(shellPluginDir)
+}
+
+func shellChoiceLabel(id string) string {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		id = "basic"
+	}
+	ids := installedShells()
+	if len(ids) == 0 {
+		return "error"
+	}
+	for _, s := range ids {
+		if s == id {
+			return id
+		}
+	}
+	return id
+}
+
 func saveShell(id string) error {
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -96,6 +132,9 @@ func saveShell(id string) error {
 	}
 	if !validShellID(id) {
 		return errString("shell id must be a name")
+	}
+	if id == "error" && len(installedShells()) == 0 {
+		return errString("no shell installed")
 	}
 	return patchSectionKey(userConfigPath(), "shell", "id", id)
 }
@@ -143,13 +182,15 @@ func (e errString) Error() string { return string(e) }
 
 type coreFile struct {
 	Daemon *struct {
-		Transport *string `yaml:"transport"`
-		FirstRun  *bool   `yaml:"first_run"`
-		Peer      *string `yaml:"peer"`
-		Listen    *string `yaml:"listen"`
-		Control   *string `yaml:"control"`
-		Certs     *string `yaml:"certs"`
-		Debug     *bool   `yaml:"debug"`
+		Transport         *string `yaml:"transport"`
+		FirstRun          *bool   `yaml:"first_run"`
+		Peer              *string `yaml:"peer"`
+		Listen            *string `yaml:"listen"`
+		Control           *string `yaml:"control"`
+		Certs             *string `yaml:"certs"`
+		Debug             *bool   `yaml:"debug"`
+		PhoneMakeAndModel *string `yaml:"phone_make_and_model"`
+		HeadUnitLabel     *string `yaml:"head_unit_label"`
 	} `yaml:"daemon"`
 	Video *struct {
 		Encoder     *string `yaml:"encoder"`
@@ -222,6 +263,12 @@ func applyCore(path string, dst *coreState) {
 		}
 		if f.Daemon.Debug != nil {
 			dst.debug = *f.Daemon.Debug
+		}
+		if f.Daemon.PhoneMakeAndModel != nil {
+			dst.phone = identityOr(*f.Daemon.PhoneMakeAndModel, "cargadgetd")
+		}
+		if f.Daemon.HeadUnitLabel != nil {
+			dst.headUnit = identityOr(*f.Daemon.HeadUnitLabel, "linux")
 		}
 	}
 	if f.Shell != nil {

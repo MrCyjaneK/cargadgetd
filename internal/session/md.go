@@ -11,6 +11,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
+	"github.com/cargadgetd/cargadgetd/internal/aapb"
 	"github.com/cargadgetd/cargadgetd/internal/cfg"
 	"github.com/cargadgetd/cargadgetd/internal/debuglog"
 	"github.com/cargadgetd/cargadgetd/internal/frame"
@@ -134,6 +137,9 @@ type MD struct {
 	side       []sideChannel
 	sideOpened map[uint8]struct{}
 
+	carAddr string
+	hf      Handsfree
+
 	Events   chan Event
 	ready    chan struct{}
 	done     chan struct{} // closed when the session ends; stops the writer
@@ -148,6 +154,9 @@ type MD struct {
 	sendQ  chan outMsg // video / other bulk
 	ctrlQ  chan outMsg // control replies - writer prefers these (pings!)
 	audioQ chan outMsg // constant PCM - between ctrl and video so large IDRs cannot starve the sink
+
+	writerStop    chan struct{}
+	writerStarted atomic.Bool
 
 	// usbBulk: FunctionFS transport - larger TLS-safe chunks + inter-fragment pause.
 	usbBulk bool
@@ -174,10 +183,14 @@ type MD struct {
 	// videoStreaming: false after MediaStop or native video focus (mode 2/3)
 	// until a projected VideoFocus (mode 1 or 4) sends StartInd.
 	videoStreaming atomic.Bool
+	projectedOnce  atomic.Bool
+	forceVideoIDR  atomic.Bool
 	// audioFocusOK: closed once when AudioFocusResponse grants focus.
 	audioFocusOK    chan struct{}
 	audioFocusOnce  sync.Once
 	audioFocusGrant atomic.Bool
+
+	audioStarted atomic.Bool
 
 	audioUnderflowN atomic.Uint64
 
@@ -215,6 +228,7 @@ func NewMD(rw io.ReadWriter, ssl *aassl.Session, logger *log.Logger) *MD {
 		sendQ:        make(chan outMsg, 2), // shallow - USB backpressure
 		ctrlQ:        make(chan outMsg, 128),
 		audioQ:       make(chan outMsg, MaxUSBAudioInFlight), // queued PCM while AIO writes
+		writerStop:   make(chan struct{}),
 		videoCredit:  make(chan struct{}, 1),
 		audioCredit:  make(chan struct{}, MaxUSBAudioInFlight),
 		audioFocusOK: make(chan struct{}),
@@ -239,10 +253,13 @@ func (m *MD) Run() error {
 }
 
 func (m *MD) writer() {
+	m.writerStarted.Store(true)
+	defer close(m.writerStop)
 	for {
 		select {
 		case <-m.done:
-			return // session over - do NOT drain queues against a closing SSL/transport
+			m.serviceCtrl()
+			return
 		default:
 		}
 		// Pings always first. Prefer video over audio so 25/s PCM cannot bury
@@ -254,6 +271,7 @@ func (m *MD) writer() {
 		default:
 			select {
 			case <-m.done:
+				m.serviceCtrl()
 				return
 			case msg := <-m.ctrlQ:
 				m.writeOut(msg)
@@ -263,6 +281,7 @@ func (m *MD) writer() {
 			default:
 				select {
 				case <-m.done:
+					m.serviceCtrl()
 					return
 				case msg := <-m.ctrlQ:
 					m.writeOut(msg)
@@ -572,11 +591,30 @@ var (
 )
 
 func (m *MD) fail(err error) {
+	m.signalDone(err)
+	m.closeTransport(err)
+}
+
+func (m *MD) finishAfterControl(err error) {
+	m.signalDone(err)
+	if m.writerStarted.Load() {
+		select {
+		case <-m.writerStop:
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	m.closeTransport(err)
+}
+
+func (m *MD) signalDone(err error) {
 	select {
 	case m.errc <- err:
 	default:
 	}
 	m.doneOnce.Do(func() { close(m.done) })
+}
+
+func (m *MD) closeTransport(err error) {
 	if eps, ok := m.rw.(endpointStopper); ok {
 		eps.Shutdown(err)
 		return
@@ -790,11 +828,11 @@ func (m *MD) handle(channel uint8, flags uint8, payload []byte) error {
 
 	case MsgAuthComplete:
 		m.log.Printf("auth complete")
-		// AACS: MD sends ServiceDiscoveryRequest
-		req := []byte{}
-		// protobuf: manufacturer=5 "cargadgetd", model=4 "linux"
-		req = append(req, encodeProtoString(5, "cargadgetd")...)
-		req = append(req, encodeProtoString(4, "linux")...)
+		d := cfg.Get().Daemon
+		req := marshalProto(&aapb.ServiceDiscoveryRequest{
+			PhoneMakeAndModel: proto.String(d.DiscoveryPhone()),
+			HeadUnitLabel:     proto.String(d.DiscoveryLabel()),
+		})
 		if err := m.sendEnc(0, 0, MsgServiceDiscoveryRequest, req); err != nil {
 			return err
 		}
@@ -811,6 +849,24 @@ func (m *MD) handle(channel uint8, flags uint8, payload []byte) error {
 		m.emit(Event{Type: "sdr", Payload: append([]byte{}, body...)})
 		return nil
 
+	case MsgByeByeRequest:
+		var bye aapb.ByeByeRequest
+		_ = proto.Unmarshal(body, &bye)
+		reason, ok := optInt(bye.Reason)
+		if !ok {
+			reason = -1
+		}
+		m.log.Printf("byebye request reason=%s body=%x", byeByeReasonName(reason), body)
+		m.capturef("BYEBYE", "reason=%s body=%x", byeByeReasonName(reason), body)
+		// Empty ByeByeResponse. Async so a stalled media write cannot block the reader.
+		m.enqueueAsync(0, frame.FlagBulk|frame.FlagEncrypted, frame.PutU16(nil, MsgByeByeResponse))
+		if reason == byeByeReasonProbe {
+			m.log.Printf("byebye probe - session stays up")
+			return nil
+		}
+		m.finishAfterControl(fmt.Errorf("byebye %s", byeByeReasonName(reason)))
+		return nil
+
 	case MsgPingRequest:
 		// Never block the reader on ping - media USB writes can stall waiting for the HU,
 		// and a blocked reader cannot drain ep2 / reply, which deadlocks DHU (ping timeout
@@ -822,13 +878,22 @@ func (m *MD) handle(channel uint8, flags uint8, payload []byte) error {
 		return nil
 
 	case MsgAudioFocusResponse:
-		// protobuf AudioFocusState: typically field 1 = state (1=STATE_GAIN).
-		m.log.Printf("audio focus response body=%x", body)
-		granted := len(body) >= 2 && body[0] == 0x08 && body[1] != 0
-		m.capturef("AUDIO_FOCUS", "granted=%v body=%x", granted, body)
+		var focus aapb.AudioFocusNotification
+		_ = proto.Unmarshal(body, &focus)
+		state, ok := optInt(focus.FocusState)
+		if !ok {
+			state = -1
+		}
+		granted := audioFocusGrantsPCM(state)
+		m.log.Printf("audio focus response state=%s body=%x", audioFocusStateName(state), body)
+		m.capturef("AUDIO_FOCUS", "granted=%v state=%s body=%x", granted, audioFocusStateName(state), body)
+		was := m.audioFocusGrant.Load()
 		if granted {
 			m.audioFocusGrant.Store(true)
 			m.audioFocusOnce.Do(func() { close(m.audioFocusOK) })
+			if m.audioStarted.Load() && !was {
+				m.sendAudioStart()
+			}
 		} else {
 			m.audioFocusGrant.Store(false)
 			m.log.Printf("audio focus NOT granted - PCM must stop")
@@ -840,7 +905,8 @@ func (m *MD) handle(channel uint8, flags uint8, payload []byte) error {
 		// Some OEM HUs send this toward the MD. Unhandled is fatal - ACK projected.
 		m.log.Printf("nav focus request body=%x", body)
 		m.capturef("NAV_FOCUS_REQ", "body=%x", body)
-		return m.sendEnc(0, 0, MsgNavigationFocusResponse, []byte{0x08, 0x01})
+		projected := int32(1)
+		return m.sendEnc(0, 0, MsgNavigationFocusResponse, marshalProto(&aapb.NavigationFocusResponse{FocusType: &projected}))
 
 	case MsgNavigationFocusResponse:
 		m.log.Printf("nav focus response body=%x", body)
@@ -907,35 +973,17 @@ func (m *MD) handleChannel(channel uint8, flags uint8, msgType uint16, body, ful
 			m.emit(Event{Type: "touch", Channel: channel, Payload: append([]byte{}, full...)})
 			return nil
 		case InputHandshakeResponse:
-			m.log.Printf("input handshake ok")
+			m.logInputBinding(channel, body)
 			m.emit(Event{Type: "input_ready", Channel: channel})
 			return nil
 		default:
 			return m.unhandled("input", channel, msgType, body)
 		}
 	case m.SensorCh:
-		switch msgType {
-		case SensorStartRequest:
-			st, _ := protoVarintField(body, 1)
-			m.log.Printf("sensor start request from HU type=%d (%s) body=%x - ACK only (MD does not send SensorEvent)",
-				st, sensorTypeName(int(st)), body)
-			m.capturef("SENSOR_START_REQ", "type=%d (%s) body=%x", st, sensorTypeName(int(st)), body)
-			resp := frame.PutU16(nil, SensorStartResponse)
-			resp = append(resp, 0x08, 0x00)
-			m.enqueueAsync(channel, frame.FlagBulk|frame.FlagEncrypted, resp)
+		if m.handleSensor(channel, msgType, body) {
 			return nil
-		case SensorStartResponse:
-			st, _ := protoVarintField(body, 1)
-			m.log.Printf("sensor start response type=%d body=%x", st, body)
-			m.capturef("SENSOR_START_RESP", "type=%d body=%x", st, body)
-			return nil
-		case SensorEvent:
-			m.log.Printf("sensor event %s body=%x", formatSensorBatch(body), body)
-			m.capturef("SENSOR", "%s body=%x", formatSensorBatch(body), body)
-			return nil
-		default:
-			return m.unhandled("sensor", channel, msgType, body)
 		}
+		return m.unhandled("sensor", channel, msgType, body)
 	case m.VideoCh:
 		switch msgType {
 		case MediaSetupResponse:
@@ -1021,7 +1069,12 @@ func videoFocusProjected(focus int) bool {
 
 // onVideoFocus handles VideoFocusIndication. body field1=focus mode.
 func (m *MD) onVideoFocus(channel uint8, body []byte) error {
-	focus := protoFirstVarint(body)
+	var ind aapb.VideoFocusIndication
+	_ = proto.Unmarshal(body, &ind)
+	focus, ok := optInt(ind.Mode)
+	if !ok {
+		focus = -1
+	}
 	m.log.Printf("video focus ind body=%x focus=%d", body, focus)
 	m.capturef("VIDEO_FOCUS", "focus=%d body=%x", focus, body)
 	if !videoFocusProjected(focus) {
@@ -1031,12 +1084,22 @@ func (m *MD) onVideoFocus(channel uint8, body []byte) error {
 		m.emit(Event{Type: "video_focus_lost", Channel: channel, Payload: append([]byte{}, body...)})
 		return nil
 	}
-	if m.videoStreaming.Load() {
-		m.log.Printf("video focus projected (focus=%d) - already streaming", focus)
+	// The first projected grant is the head unit showing our video. AllowVideo
+	// does not count and does not request an IDR, so this grant sends StartInd
+	// again and sets forceVideoIDR. A later grant while we are still projected
+	// sends nothing (DHU focus=4 flap reopened Codec2). A grant after native
+	// focus or MediaStop sends StartInd again because streaming was cleared.
+	first := !m.projectedOnce.Swap(true)
+	if first || !m.videoStreaming.Load() {
+		m.forceVideoIDR.Store(true)
+		if first && m.videoStreaming.Load() {
+			m.log.Printf("video focus projected (focus=%d) - keyframe after blind start", focus)
+		}
+		m.sendVideoStart(channel)
 		m.emit(Event{Type: "video_focus", Channel: channel, Payload: append([]byte{}, body...)})
 		return nil
 	}
-	m.sendVideoStart(channel)
+	m.log.Printf("video focus projected (focus=%d) - already streaming", focus)
 	m.emit(Event{Type: "video_focus", Channel: channel, Payload: append([]byte{}, body...)})
 	return nil
 }
@@ -1051,7 +1114,7 @@ func (m *MD) sendVideoStart(channel uint8) {
 		cfgIdx = 0
 	}
 	ind := frame.PutU16(nil, MediaStartInd)
-	ind = append(ind, 0x08, 0x00, 0x10, byte(cfgIdx))
+	ind = append(ind, mediaStartBody(cfgIdx)...)
 	m.log.Printf("video StartInd session=0 config_index=%d size=%dx%d m=%dx%d", cfgIdx, vw, vh, mw, mh)
 	m.enqueueAsync(channel, frame.FlagBulk|frame.FlagEncrypted, ind)
 	m.videoStreaming.Store(true)
@@ -1116,14 +1179,6 @@ func (m *MD) clearVideoCredit(why string) {
 	}
 }
 
-// protoFirstVarint returns the first protobuf varint value (field 1 wire), or -1.
-func protoFirstVarint(body []byte) int {
-	if len(body) < 2 || body[0] != 0x08 {
-		return -1
-	}
-	return int(body[1]) // single-byte varint (our observed HU bodies)
-}
-
 func (m *MD) signalWait(wait map[uint8]chan struct{}, id uint8) {
 	m.mu.Lock()
 	ch := wait[id]
@@ -1139,68 +1194,55 @@ func (m *MD) signalWait(wait map[uint8]chan struct{}, id uint8) {
 }
 
 func mediaSinkCluster(media []byte) bool {
-	if len(media) == 0 {
+	var sink aapb.MediaSinkService
+	if len(media) == 0 || proto.Unmarshal(media, &sink) != nil {
 		return false
 	}
-	if id, ok := protoVarintField(media, 6); ok && id != 0 {
-		return true
-	}
-	if typ, ok := protoVarintField(media, 7); ok && typ != 0 {
-		return true
-	}
-	return false
+	return sink.GetDisplayId() != 0 || sink.GetDisplayType() != 0
 }
 
 func inputMainTouch(ch []byte, w, h int) bool {
 	if w <= 0 || h <= 0 {
 		return false
 	}
-	in := lengthField(ch, 4)
-	if len(in) == 0 {
+	var raw aapb.RawService
+	if proto.Unmarshal(ch, &raw) != nil {
 		return true
 	}
-	if id, ok := protoVarintField(in, 5); ok && id != 0 {
-		return false
+	in, ok := rawField(&raw, "input_source")
+	if !ok {
+		return true
 	}
-	return true
+	var src aapb.InputSourceService
+	if proto.Unmarshal(in, &src) != nil || src.DisplayId == nil {
+		return true
+	}
+	return src.GetDisplayId() == 0
 }
 
 func (m *MD) parseSDR(body []byte) {
 	m.log.Printf("SDR raw (%d bytes)=%x", len(body), body)
-	// ServiceDiscoveryResponse: repeated Channel channels = 1
+	var disc aapb.RawDiscovery
+	if err := proto.Unmarshal(body, &disc); err != nil {
+		m.log.Printf("SDR decode: %v", err)
+		return
+	}
 	var audioSinks []audioSink
 	var side []sideChannel
 	var sawVideo, sawMainVideo, sawInput, sawMainInput, sawSensor bool
-	i := 0
-	for i < len(body) {
-		tag, n := readVarint(body[i:])
-		if n == 0 {
-			break
-		}
-		i += n
-		fn, wt := int(tag>>3), int(tag&7)
-		if wt != 2 {
-			if wt == 0 {
-				_, n2 := readVarint(body[i:])
-				i += n2
-				continue
-			}
-			break
-		}
-		l, n2 := readVarint(body[i:])
-		i += n2
-		msg := body[i : i+int(l)]
-		i += int(l)
-		if fn != 1 {
+	for _, svc := range disc.GetServices() {
+		id := uint64(svc.GetId())
+		kind := rawServiceKind(svc)
+		msg, err := proto.Marshal(svc)
+		if err != nil {
 			continue
 		}
-		id, kind := parseChannelBlob(msg)
 		if id == 0 {
 			continue
 		}
 		switch kind {
 		case "video":
-			media := channelMedia(msg)
+			media := svc.GetMediaSink()
 			cfgs := parseMediaVideoConfigs(media)
 			cluster := mediaSinkCluster(media)
 			m.mu.Lock()
@@ -1229,7 +1271,7 @@ func (m *MD) parseSDR(body []byte) {
 			}
 			m.log.Printf("SDR video channel=%d %s configs=%s", id, role, formatVideoCfgs(cfgs))
 		case "audio":
-			media := channelMedia(msg)
+			media := svc.GetMediaSink()
 			typ := parseMediaAudioType(media)
 			cfgs := parseMediaAudioConfigs(media)
 			m.log.Printf("SDR audio channel=%d type=%s configs=%s", id, audioTypeName(typ), formatAudioCfgs(cfgs))
@@ -1265,11 +1307,25 @@ func (m *MD) parseSDR(body []byte) {
 				m.log.Printf("SDR input channel=%d touch=unset buttons=%v blob=%x", id, btns, msg)
 			}
 			m.capturef("SDR", "input ch=%d touch=%dx%d buttons=%v blob=%x", id, w, h, btns, msg)
+		case "bluetooth":
+			addr := parseCarAddress(msg)
+			m.mu.Lock()
+			if addr != "" {
+				m.carAddr = addr
+			}
+			h := m.hf
+			side = append(side, sideChannel{id: uint8(id), kind: "bluetooth"})
+			m.mu.Unlock()
+			if h != nil && addr != "" {
+				h.SetAddress(addr)
+			}
+			m.log.Printf("SDR channel=%d kind=bluetooth address=%s", id, addr)
+			m.capturef("SDR", "channel=%d kind=bluetooth address=%s blob=%x", id, addr, msg)
 		case "sensor":
 			types := parseSensorTypes(msg)
 			m.mu.Lock()
 			if sawSensor && m.SensorCh != 0 {
-				side = append(side, sideChannel{id: m.SensorCh, kind: "sensor"})
+				side = append(side, sideChannel{id: m.SensorCh, kind: "sensor", sensors: append([]int(nil), m.sensorTypes...)})
 			}
 			sawSensor = true
 			m.SensorCh = uint8(id)
@@ -1322,143 +1378,6 @@ func (m *MD) parseSDR(body []byte) {
 		audioKind, audioCh, ac, aidx, wantKind, wantAudioIdx, formatAudioCfgs(audioCfgs))
 }
 
-func parseChannelBlob(b []byte) (id uint64, kind string) {
-	i := 0
-	hasVideoCfg := false
-	mediaType := -1
-	for i < len(b) {
-		tag, n := readVarint(b[i:])
-		if n == 0 {
-			break
-		}
-		i += n
-		fn, wt := int(tag>>3), int(tag&7)
-		if wt == 0 {
-			v, n2 := readVarint(b[i:])
-			i += n2
-			if fn == 1 {
-				id = v
-			}
-			continue
-		}
-		if wt != 2 {
-			break
-		}
-		l, n2 := readVarint(b[i:])
-		i += n2
-		sub := b[i : i+int(l)]
-		i += int(l)
-		switch fn {
-		case 2:
-			kind = "sensor"
-		case 3: // MediaChannel
-			mt, hasVC := peekMedia(sub)
-			mediaType = mt
-			hasVideoCfg = hasVC
-			if hasVC || mt == 3 {
-				kind = "video"
-			} else if mt == 1 {
-				kind = "audio"
-			} else if kind == "" {
-				kind = "media"
-			}
-		case 4:
-			kind = "input"
-		case 5:
-			kind = "media_input"
-		case 6:
-			kind = "bluetooth"
-		case 7:
-			kind = "radio"
-		case 8:
-			kind = "navigation"
-		case 9:
-			kind = "media_playback"
-		case 10:
-			kind = "phone_status"
-		case 11:
-			kind = "media_browser"
-		case 12:
-			kind = "vendor"
-		case 13:
-			kind = "notification"
-		case 14:
-			kind = "wifi_projection"
-		case 15:
-			kind = "car_control"
-		case 16:
-			kind = "car_local_media"
-		case 17:
-			kind = "buffered_media"
-		case 18:
-			kind = "car_intent"
-		}
-	}
-	_ = mediaType
-	_ = hasVideoCfg
-	return id, kind
-}
-
-func channelMedia(b []byte) []byte {
-	i := 0
-	for i < len(b) {
-		tag, n := readVarint(b[i:])
-		if n == 0 {
-			break
-		}
-		i += n
-		fn, wt := int(tag>>3), int(tag&7)
-		if wt == 0 {
-			_, n2 := readVarint(b[i:])
-			i += n2
-			continue
-		}
-		if wt != 2 {
-			break
-		}
-		l, n2 := readVarint(b[i:])
-		i += n2
-		sub := b[i : i+int(l)]
-		i += int(l)
-		if fn == 3 {
-			return sub
-		}
-	}
-	return nil
-}
-
-func peekMedia(b []byte) (mediaType int, hasVideoCfg bool) {
-	mediaType = -1
-	i := 0
-	for i < len(b) {
-		tag, n := readVarint(b[i:])
-		if n == 0 {
-			break
-		}
-		i += n
-		fn, wt := int(tag>>3), int(tag&7)
-		if wt == 0 {
-			v, n2 := readVarint(b[i:])
-			i += n2
-			if fn == 1 {
-				mediaType = int(v)
-			}
-			continue
-		}
-		if wt == 2 {
-			l, n2 := readVarint(b[i:])
-			i += n2
-			i += int(l)
-			if fn == 4 {
-				hasVideoCfg = true
-			}
-			continue
-		}
-		break
-	}
-	return mediaType, hasVideoCfg
-}
-
 func readVarint(b []byte) (uint64, int) {
 	var x uint64
 	var s uint
@@ -1499,7 +1418,8 @@ func (m *MD) OpenVideo() error {
 	}
 	wait := m.armWait(m.setupWait, m.VideoCh)
 	// SetupRequest: NO Specific flag (AACS VideoChannelHandler).
-	if err := m.sendEnc(m.VideoCh, 0, MediaSetupRequest, []byte{0x08, 0x03}); err != nil {
+	videoCodec := int32(3)
+	if err := m.sendEnc(m.VideoCh, 0, MediaSetupRequest, marshalProto(&aapb.MediaSetupRequest{CodecType: &videoCodec})); err != nil {
 		return err
 	}
 	return m.await(wait, 5*time.Second, "video setup")
@@ -1511,6 +1431,32 @@ func (m *MD) OpenInput() error {
 		return err
 	}
 	return m.sendInputBinding(m.InputCh)
+}
+
+func (m *MD) logInputBinding(channel uint8, body []byte) {
+	var resp aapb.KeyBindingResponse
+	if proto.Unmarshal(body, &resp) != nil || resp.Status == nil {
+		m.log.Printf("input handshake channel=%d body=%x", channel, body)
+		return
+	}
+	status := resp.GetStatus()
+	if status == 0 {
+		m.log.Printf("input handshake ok channel=%d", channel)
+		return
+	}
+	m.log.Printf("input handshake rejected channel=%d status=%d (%s) body=%x",
+		channel, status, messageStatusName(status), body)
+}
+
+func messageStatusName(status int32) string {
+	switch status {
+	case 0:
+		return "OK"
+	case -18:
+		return "KEYCODE_NOT_BOUND"
+	default:
+		return "status"
+	}
 }
 
 func (m *MD) sendInputBinding(ch uint8) error {
@@ -1537,14 +1483,15 @@ func (m *MD) OpenSensor() error {
 	m.mu.Lock()
 	types := append([]int(nil), m.sensorTypes...)
 	m.mu.Unlock()
-	m.log.Printf("sensor channel open types=%s - wait for HU events (no StartRequest)", formatSensorTypes(types))
+	m.logSensorOpen(m.SensorCh, types)
 	return nil
 }
 
 // sideChannel is an advertised service we open and then only log.
 type sideChannel struct {
-	id   uint8
-	kind string
+	id      uint8
+	kind    string
+	sensors []int
 }
 
 func (m *MD) OpenSide() {
@@ -1574,20 +1521,27 @@ func (m *MD) openSideOnce(id uint8, kind string) {
 	}
 	m.sideOpened[id] = struct{}{}
 	found := false
+	var sensors []int
 	for _, s := range m.side {
-		if s.id == id {
-			found = true
-			break
+		if s.id != id {
+			continue
+		}
+		found = true
+		if s.kind == "sensor" {
+			sensors = append([]int(nil), s.sensors...)
 		}
 	}
 	if !found {
-		m.side = append(m.side, sideChannel{id: id, kind: kind})
+		m.side = append(m.side, sideChannel{id: id, kind: kind, sensors: sensors})
 	}
 	m.mu.Unlock()
 	m.log.Printf("open side channel=%d kind=%s", id, kind)
 	if err := m.openChannel(id); err != nil {
 		m.log.Printf("open side channel=%d kind=%s: %v", id, kind, err)
 		return
+	}
+	if kind == "sensor" {
+		m.logSensorOpen(id, sensors)
 	}
 	if kind == "input" {
 		if err := m.sendInputBinding(id); err != nil {
@@ -1604,7 +1558,7 @@ func (m *MD) handleSide(kind string, channel uint8, msgType uint16, body, full [
 			m.emit(Event{Type: "touch", Channel: channel, Payload: append([]byte{}, full...)})
 			return true
 		case InputHandshakeResponse:
-			m.log.Printf("input handshake ok channel=%d", channel)
+			m.logInputBinding(channel, body)
 			return true
 		}
 	case "media_playback":
@@ -1612,6 +1566,8 @@ func (m *MD) handleSide(kind string, channel uint8, msgType uint16, body, full [
 			m.onClusterPad(channel, body)
 			return true
 		}
+	case "sensor":
+		return m.handleSensor(channel, msgType, body)
 	}
 	return false
 }
@@ -1625,19 +1581,21 @@ func (m *MD) scheduleSideServices(body []byte) {
 }
 
 func sideFromUpdate(body []byte) (uint8, string, bool) {
-	svc, ok := protoBytesField(body, 1)
-	if !ok {
+	var disc aapb.RawDiscovery
+	if proto.Unmarshal(body, &disc) != nil || len(disc.GetServices()) == 0 {
 		return 0, "", false
 	}
-	id, kind := parseChannelBlob(svc)
-	if id == 0 || id > 255 {
+	svc := disc.GetServices()[0]
+	id := svc.GetId()
+	if id <= 0 || id > 255 {
 		return 0, "", false
 	}
+	kind := rawServiceKind(svc)
 	if kind == "" {
 		kind = "unknown"
 	}
 	if kind == "audio" {
-		kind = "audio/" + audioTypeName(parseMediaAudioType(channelMedia(svc)))
+		kind = "audio/" + audioTypeName(parseMediaAudioType(svc.GetMediaSink()))
 	}
 	return uint8(id), kind, true
 }
@@ -1692,8 +1650,10 @@ func knownMessage(msgType uint16, body []byte) (string, bool) {
 	case MsgChannelCloseNotification:
 		return "channel close", true
 	case MsgByeByeRequest:
-		if v, ok := protoVarintField(body, 1); ok {
-			return fmt.Sprintf("byebye request reason=%s", byeByeReasonName(int(v))), true
+		var bye aapb.ByeByeRequest
+		_ = proto.Unmarshal(body, &bye)
+		if v, ok := optInt(bye.Reason); ok {
+			return fmt.Sprintf("byebye request reason=%s", byeByeReasonName(v)), true
 		}
 		return "byebye request", true
 	case MsgByeByeResponse:
@@ -1707,7 +1667,9 @@ func knownMessage(msgType uint16, body []byte) (string, bool) {
 	case MsgBatteryStatusNotification:
 		return formatBattery(body), true
 	case MsgCallAvailabilityStatus:
-		if v, ok := protoVarintField(body, 1); ok {
+		var call aapb.CallAvailability
+		_ = proto.Unmarshal(body, &call)
+		if v, ok := optInt(call.Available); ok {
 			return fmt.Sprintf("call availability available=%t", v != 0), true
 		}
 		return "call availability", true
@@ -1726,15 +1688,17 @@ func knownMessage(msgType uint16, body []byte) (string, bool) {
 	case MediaMicResponse:
 		return "microphone response", true
 	case VideoFocusRequest:
-		mode, hasMode := protoVarintField(body, 2)
-		reason, hasReason := protoVarintField(body, 3)
+		var req aapb.VideoFocusRequest
+		_ = proto.Unmarshal(body, &req)
+		mode, hasMode := optInt(req.Mode)
+		reason, hasReason := optInt(req.Reason)
 		switch {
 		case hasMode && hasReason:
-			return fmt.Sprintf("video focus request mode=%s reason=%s", videoFocusModeName(int(mode)), videoFocusReasonName(int(reason))), true
+			return fmt.Sprintf("video focus request mode=%s reason=%s", videoFocusModeName(mode), videoFocusReasonName(reason)), true
 		case hasMode:
-			return fmt.Sprintf("video focus request mode=%s", videoFocusModeName(int(mode))), true
+			return fmt.Sprintf("video focus request mode=%s", videoFocusModeName(mode)), true
 		case hasReason:
-			return fmt.Sprintf("video focus request reason=%s", videoFocusReasonName(int(reason))), true
+			return fmt.Sprintf("video focus request reason=%s", videoFocusReasonName(reason)), true
 		default:
 			return "video focus request", true
 		}
@@ -1761,8 +1725,10 @@ func knownMessage(msgType uint16, body []byte) (string, bool) {
 	case MediaOptions:
 		return "media options", true
 	case MediaCriticalUI:
-		if v, ok := protoVarintField(body, 1); ok {
-			return fmt.Sprintf("critical ui focus=%s", criticalUIFocusName(int(v))), true
+		var ui aapb.CriticalUI
+		_ = proto.Unmarshal(body, &ui)
+		if v, ok := optInt(ui.Focus); ok {
+			return fmt.Sprintf("critical ui focus=%s", criticalUIFocusName(v)), true
 		}
 		return "critical ui", true
 	default:
@@ -1771,18 +1737,24 @@ func knownMessage(msgType uint16, body []byte) (string, bool) {
 }
 
 func formatBattery(body []byte) string {
+	var bat aapb.BatteryStatus
+	_ = proto.Unmarshal(body, &bat)
 	s := "battery status"
-	if v, ok := protoVarintField(body, 1); ok {
+	if v, ok := optInt(bat.Level); ok {
 		s += fmt.Sprintf(" level=%d", v)
 	}
-	if v, ok := protoVarintField(body, 2); ok {
+	if v, ok := optInt(bat.SecondsRemaining); ok {
 		s += fmt.Sprintf(" seconds=%d", v)
 	}
-	if v, ok := protoVarintField(body, 3); ok {
-		s += fmt.Sprintf(" low_power=%t", v != 0)
+	if bat.LowPower != nil {
+		s += fmt.Sprintf(" low_power=%t", bat.GetLowPower())
 	}
 	return s
 }
+
+// byeByeReasonProbe is GAL ByeByeReason PROBE_SUPPORTED. It asks whether
+// the peer speaks ByeBye; answering it must not end the session.
+const byeByeReasonProbe = 5
 
 func byeByeReasonName(v int) string {
 	switch v {
@@ -1870,14 +1842,16 @@ func (m *MD) OpenAudio() error {
 	wait := m.armWait(m.setupWait, m.AudioCh)
 	// SetupRequest type=PCM (1). Config index selects rate; channel count is
 	// whatever the HU advertised (Pixel→DHU used stereo-sized ~8KiB PCM URBs).
-	if err := m.sendEnc(m.AudioCh, 0, MediaSetupRequest, []byte{0x08, 0x01}); err != nil {
+	pcm := int32(1)
+	if err := m.sendEnc(m.AudioCh, 0, MediaSetupRequest, marshalProto(&aapb.MediaSetupRequest{CodecType: &pcm})); err != nil {
 		return err
 	}
 	if err := m.await(wait, 5*time.Second, "audio setup"); err != nil {
 		return err
 	}
 	// Request audio focus (GAIN=1) on control channel - must be granted before PCM.
-	if err := m.sendEnc(0, 0, MsgAudioFocusRequest, []byte{0x08, 0x01}); err != nil {
+	gain := int32(1)
+	if err := m.sendEnc(0, 0, MsgAudioFocusRequest, marshalProto(&aapb.AudioFocusRequest{RequestType: &gain})); err != nil {
 		return err
 	}
 	select {
@@ -1890,15 +1864,12 @@ func (m *MD) OpenAudio() error {
 	}
 	// StartIndication: session=0, config_index from SDR (48kHz stereo when advertised).
 	// audio.config_index selects that audio_configs[] entry.
-	_, _, cfgIdx := m.AudioFormat()
-	if cfgIdx < 0 {
-		cfgIdx = 1
-	}
+	cfgIdx, start := m.audioStartBody()
 	m.log.Printf("audio StartInd config_index=%d", cfgIdx)
-	start := []byte{0x08, 0x00, 0x10, byte(cfgIdx)}
 	if err := m.sendEnc(m.AudioCh, 0, MediaStartInd, start); err != nil {
 		return err
 	}
+	m.audioStarted.Store(true)
 	// Default: skip silence primes. Priming then stopping underflows the DHU
 	// sink and correlated with video MediaAck death; the AV loop's first
 	// sendTone covers StartInd. audio.force_prime restores the old primes.
@@ -1940,7 +1911,9 @@ func (m *MD) await(ch <-chan struct{}, d time.Duration, what string) error {
 func (m *MD) openChannel(id uint8) error {
 	wait := m.armWait(m.openWait, id)
 	// ChannelOpenRequest: Specific flag required.
-	body := []byte{0x08, 0x00, 0x10, byte(id)}
+	priority := int32(0)
+	serviceID := int32(id)
+	body := marshalProto(&aapb.ChannelOpenRequest{Priority: &priority, ServiceId: &serviceID})
 	if err := m.sendEnc(id, frame.FlagSpecific, MsgChannelOpenRequest, body); err != nil {
 		return err
 	}
@@ -1964,8 +1937,66 @@ func (m *MD) AllowVideo() {
 // VideoStreaming reports whether the HU currently wants video (after focus/Start).
 func (m *MD) VideoStreaming() bool { return m.videoStreaming.Load() }
 
-// AudioFocusGranted is true after a non-zero AudioFocusResponse.
+func (m *MD) ConsumeForceVideoIDR() bool { return m.forceVideoIDR.Swap(false) }
+
 func (m *MD) AudioFocusGranted() bool { return m.audioFocusGrant.Load() }
+
+// audioFocusGrantsPCM reports whether PCM may flow for a GAL AudioFocusStateType.
+// GAIN=1, GAIN_TRANSIENT=2, LOSS=3, LOSS_TRANSIENT_CAN_DUCK=4, LOSS_TRANSIENT=5,
+// GAIN_MEDIA_ONLY=6, GAIN_TRANSIENT_GUIDANCE_ONLY=7.
+func audioFocusGrantsPCM(state int) bool {
+	switch state {
+	case 1, 2, 4, 6, 7:
+		return true
+	default:
+		return false
+	}
+}
+
+func audioFocusStateName(v int) string {
+	switch v {
+	case 1:
+		return "GAIN"
+	case 2:
+		return "GAIN_TRANSIENT"
+	case 3:
+		return "LOSS"
+	case 4:
+		return "LOSS_TRANSIENT_CAN_DUCK"
+	case 5:
+		return "LOSS_TRANSIENT"
+	case 6:
+		return "GAIN_MEDIA_ONLY"
+	case 7:
+		return "GAIN_TRANSIENT_GUIDANCE_ONLY"
+	default:
+		return fmt.Sprintf("%d", v)
+	}
+}
+
+func (m *MD) audioStartBody() (cfgIdx int, body []byte) {
+	_, _, cfgIdx = m.AudioFormat()
+	if cfgIdx < 0 || cfgIdx > 127 {
+		cfgIdx = 1
+	}
+	return cfgIdx, mediaStartBody(cfgIdx)
+}
+
+func mediaStartBody(cfgIdx int) []byte {
+	sessionID := int32(0)
+	index := uint32(cfgIdx)
+	return marshalProto(&aapb.MediaStartNotification{SessionId: &sessionID, ConfigurationIndex: &index})
+}
+
+// sendAudioStart tells the HU to take PCM again after focus returns.
+// The reader calls this, so the enqueue must not wait on a media write.
+func (m *MD) sendAudioStart() {
+	cfgIdx, start := m.audioStartBody()
+	m.log.Printf("audio focus regained - sending StartInd config_index=%d", cfgIdx)
+	p := frame.PutU16(nil, MediaStartInd)
+	p = append(p, start...)
+	m.enqueueAsync(m.AudioCh, frame.FlagBulk|frame.FlagEncrypted, p)
+}
 
 // ReserveVideoCredit waits up to wait for a free USB video slot (inFlight++).
 // wait<=0 is a single non-blocking try. Call Encode only after this succeeds;
@@ -2258,13 +2289,6 @@ func (m *MD) SendPCM(tsMicros uint64, pcm []byte) error {
 		return err
 	}
 	return m.enqueueTimeout(m.AudioCh, frame.FlagBulk|frame.FlagEncrypted, p, timeout)
-}
-
-// encodeProtoString encodes a protobuf wire string field.
-func encodeProtoString(fieldNumber int, s string) []byte {
-	tag := byte(fieldNumber<<3 | 2)
-	b := []byte{tag, byte(len(s))}
-	return append(b, s...)
 }
 
 func headHex(b []byte, n int) []byte {
