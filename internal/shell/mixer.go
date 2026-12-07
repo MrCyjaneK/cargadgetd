@@ -1,6 +1,9 @@
 package shell
 
-import "sync"
+import (
+	"sync"
+	"time"
+)
 
 // Mixer queues plugin PCM into the USB output format.
 // Play is a FIFO: consecutive chunks from one stream are concatenated, not
@@ -14,7 +17,23 @@ type Mixer struct {
 	pending []int16
 	onPlay  func()
 	primed  bool // true after we have held one Mix-chunk ahead
-	closed  bool // PlayBlocking returns; session capture is stopping
+	// underrun counts consecutive Mix calls with an empty queue, so the
+	// prebuffer is only rebuilt after a real gap, not after jitter.
+	underrun int
+	closed   bool // PlayBlocking returns; session capture is stopping
+
+	// last is the previous chunk actually written, used to hold audio when the
+	// producer is late. heldFrames and shortChunks count what that cost, so the
+	// daemon can say "the producer is late" instead of leaving us guessing.
+	last        []int16
+	heldFrames  uint64
+	shortChunks uint64
+
+	// lastSound is when non-silent PCM was last queued. The music loopback also
+	// feeds silence, continuously, so "a plugin called Play" says nothing about
+	// whether there is anything to hear - and asking the head unit for the audio
+	// every time it does drags its source back to us every second.
+	lastSound time.Time
 }
 
 func NewMixer(rate, chans int) *Mixer {
@@ -85,6 +104,9 @@ func (m *Mixer) enqueue(pcm []int16, nframes, channels, rate int, block bool) {
 			return
 		}
 	}
+	if !allZero(host) {
+		m.lastSound = time.Now()
+	}
 	m.pending = append(m.pending, host...)
 	if !block {
 		if extra := len(m.pending) - m.maxPending(); extra > 0 {
@@ -130,7 +152,19 @@ func (m *Mixer) Pending() bool {
 
 // Mix writes one host-format chunk into dst (zeros dst first).
 // Starts only after two full chunks are queued (one to send, one ahead).
-// Never copies a partial chunk - a short buffer is silence, not a click.
+//
+// A producer is allowed to be late. When the queue runs short, the missing
+// frames repeat the tail of the audio we do have, crossfaded over one
+// millisecond, instead of padding with silence.
+//
+// Silence was measurably wrong. With the PCM the car receives recorded for 20 s
+// of a 440 Hz tone, a producer that paced itself with "play 10 ms, sleep 10 ms"
+// left an all-zero 10 ms block between two loud windows and sample deltas of
+// 0.24 where a 0.25-amplitude 440 Hz sine cannot exceed 0.014: a hole, which is
+// an audible click, and the car's sink had nothing to play for that instant.
+// Repeating the tail keeps the waveform continuous. A producer that genuinely
+// stops still unprimes after half a second of nothing (a held chunk must not
+// become a 33 ms buzz).
 func (m *Mixer) Mix(dst []int16) {
 	for i := range dst {
 		dst[i] = 0
@@ -147,15 +181,117 @@ func (m *Mixer) Mix(dst []int16) {
 		}
 		m.primed = true
 	}
-	if len(m.pending) < need {
-		if len(m.pending) == 0 {
-			m.primed = false
-		}
+	n := copy(dst, m.pending)
+	m.pending = m.pending[n:]
+	if n == need {
+		m.underrun = 0
+		m.last = append(m.last[:0], dst...)
+		m.cond.Broadcast()
 		return
 	}
-	copy(dst, m.pending[:need])
-	m.pending = m.pending[need:]
+	if n == 0 {
+		// Nothing at all: give a slow producer half a second before the
+		// prebuffer requirement comes back.
+		m.underrun++
+		if m.underrun > 15 {
+			m.primed = false
+			m.underrun = 0
+		}
+	} else {
+		m.underrun = 0
+	}
+	m.fillShort(dst, n)
+	if n > 0 {
+		m.last = append(m.last[:0], dst...)
+	}
 	m.cond.Broadcast()
+}
+
+// SoundWithin reports whether non-silent PCM reached the mixer in the last d.
+// Silence is excluded on purpose: a producer that keeps calling Play with zeros
+// must not be able to take the head unit's audio source.
+func (m *Mixer) SoundWithin(d time.Duration) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return !m.lastSound.IsZero() && time.Since(m.lastSound) <= d
+}
+
+// allZero reports whether every sample is zero, without allocating.
+func allZero(s []int16) bool {
+	for _, v := range s {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// Held reports frames of wrap-fill (held instead of silenced) and the number of
+// short Mix calls that needed it.
+func (m *Mixer) Held() (frames, shorts uint64) {
+	if m == nil {
+		return 0, 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.heldFrames, m.shortChunks
+}
+
+// fillShort completes a short Mix (n of len(dst) samples written) by repeating
+// audio rather than leaving zeros. Everything here is counted in frames: n is a
+// sample count, and mixing the two units writes past the end of dst on stereo.
+func (m *Mixer) fillShort(dst []int16, n int) {
+	ch := m.chans
+	if ch < 1 {
+		return
+	}
+	needF := len(dst) / ch
+	haveF := n / ch
+	fill := needF - haveF
+	if fill <= 0 {
+		return
+	}
+	// The frame to crossfade from: the last real sample pair before the seam.
+	var seam []int16
+	switch {
+	case haveF > 0 && haveF*ch <= len(dst):
+		seam = dst[(haveF-1)*ch : haveF*ch]
+	case len(m.last) == len(dst):
+		seam = m.last[(needF-1)*ch:]
+	}
+	var src []int16
+	switch {
+	case haveF >= fill:
+		// Natural continuation: repeat the tail we just wrote.
+		src = dst[(haveF-fill)*ch : haveF*ch]
+	case len(m.last) == len(dst):
+		// The queue was empty: repeat the previous chunk's tail.
+		src = m.last[(needF-fill)*ch:]
+	default:
+		return // nothing behind the first chunk: silence is all we have
+	}
+	copy(dst[n:], src)
+	// One millisecond of crossfade at the seam. It must start *from* the held
+	// sample and reach the wrap, not the other way round: starting at the wrap
+	// leaves the same step the fade was meant to remove (measured: 0.105 where a
+	// 440 Hz sine allows 0.014).
+	if len(seam) == ch && fill >= 2 {
+		cf := m.rate / 1000
+		if cf > fill {
+			cf = fill
+		}
+		for i := 0; i < cf; i++ {
+			a := float64(i) / float64(cf-1) // 0 = held sample, 1 = wrapped waveform
+			for c := 0; c < ch; c++ {
+				dst[(haveF+i)*ch+c] = int16((1-a)*float64(seam[c]) + a*float64(dst[(haveF+i)*ch+c]))
+			}
+		}
+	}
+	m.heldFrames += uint64(fill)
+	m.shortChunks++
 }
 
 func resample(in []int16, nframes, inCh, inRate, outRate, outCh int) []int16 {
