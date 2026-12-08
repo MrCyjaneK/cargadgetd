@@ -28,6 +28,19 @@ type pcmOut struct {
 	opened atomic.Bool
 	openMu sync.Mutex
 
+	// drainBuf takes audio out of the mixer while the unit has been handed its
+	// own source back: without it PlayBlocking stalls the loopback, the queue
+	// stays full of silence and SoundWithin never sees the player's audio, so the
+	// focus is never asked for again.
+	drainBuf []int16
+
+	// Focus policy state, owned by focusTick (see there).
+	silent       bool
+	silentFrames int
+	loudSince    time.Time
+	askedAt      time.Time
+	ducked       bool
+
 	videoTS   atomic.Uint64
 	coolUntil atomic.Int64
 	coolN     atomic.Uint64
@@ -39,7 +52,11 @@ func newPCMOut(md *session.MD, ui *shell.Shell, usb, want bool, tick time.Durati
 		md: md, ui: ui, usb: usb, want: want, tick: tick,
 		channels: channels, rate: rate, buf: buf,
 		dump: newPCMDumper("usb"),
-		kick: make(chan struct{}, 1),
+		// Nothing is playing when the channel opens: start as silent so the
+		// focus is handed back instead of held.
+		silent:   true,
+		drainBuf: make([]int16, len(buf)),
+		kick:     make(chan struct{}, 1),
 	}
 }
 
@@ -112,6 +129,7 @@ func (p *pcmOut) send(chunks int, baseTS uint64) {
 		}
 		p.ts += step
 		p.ui.Mixer().Mix(p.buf)
+		p.silent = isSilentPCM(p.buf)
 		p.dump.write(p.buf, p.channels, p.rate)
 		if err := p.md.SendPCM(p.ts, shell.PCM16LE(p.buf)); err != nil {
 			if errors.Is(err, session.ErrNoAudioCredit) {
@@ -127,7 +145,90 @@ func (p *pcmOut) withVideo(ts uint64) {
 	if p.usb {
 		return
 	}
-	p.send(1, ts)
+	p.focusTick()
+	if !p.md.AudioFocusGranted() {
+		p.ui.Mixer().Mix(p.drainBuf)
+	} else {
+		p.send(1, ts)
+	}
+}
+
+// focusTick owns the audio focus, once per audio tick, before send. Three things
+// stay true:
+//
+//   - the unit gets its own source back after two seconds of silence, so the
+//     driver keeps their volume and their other inputs;
+//   - the audio is only asked for when there is something to hear. The music
+//     loopback feeds silence continuously, so asking on every play() took the
+//     unit's source back about a second after the driver had chosen it;
+//   - a short sound ducks under the unit's source (MAY_DUCK); only music - four
+//     seconds of continuous sound - asks to take that source over.
+func (p *pcmOut) focusTick() {
+	if !p.want || !p.opened.Load() {
+		return
+	}
+	if !p.md.AudioFocusGranted() {
+		if !p.ui.Mixer().SoundWithin(400 * time.Millisecond) {
+			return
+		}
+		retry := time.Second
+		if p.md.AudioFocusLostByUnit() {
+			// The driver picked another source on the unit: worth one more try
+			// for real sound, but not a fight.
+			retry = 5 * time.Second
+		}
+		if time.Since(p.askedAt) < retry {
+			return
+		}
+		p.askedAt = time.Now()
+		log.Printf("audio: sound ready - asking the unit to duck its own source")
+		if err := p.md.RequestDuckFocus(); err != nil {
+			log.Printf("audio: focus request: %v", err)
+			return
+		}
+		p.ducked = true
+		p.mu.Lock()
+		p.tsInit = false
+		p.mu.Unlock()
+		return
+	}
+	if p.silent {
+		p.silentFrames++
+		if p.silentFrames > 15 {
+			p.loudSince = time.Time{}
+		}
+		if p.silentFrames == 60 {
+			p.silentFrames = 0
+			if err := p.md.ReleaseAudioFocus(); err != nil {
+				log.Printf("audio: focus release: %v", err)
+			} else {
+				log.Printf("audio: 2s idle - focus released, the car keeps its own source")
+			}
+		}
+		return
+	}
+	p.silentFrames = 0
+	if p.loudSince.IsZero() {
+		p.loudSince = time.Now()
+	}
+	if p.ducked && time.Since(p.loudSince) > 4*time.Second {
+		log.Printf("audio: 4s of sound - asking for the unit's source")
+		if err := p.md.UpgradeToGain(); err != nil {
+			log.Printf("audio: focus upgrade: %v", err)
+		} else {
+			p.ducked = false
+		}
+	}
+}
+
+// isSilentPCM reports whether every sample is zero.
+func isSilentPCM(pcm []int16) bool {
+	for _, v := range pcm {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *pcmOut) startUSB() {
@@ -142,6 +243,7 @@ func (p *pcmOut) startUSB() {
 			case <-p.md.Done():
 				return
 			case <-tick.C:
+				p.focusTick()
 				if !p.opened.Load() || !p.md.AudioFocusGranted() {
 					continue
 				}

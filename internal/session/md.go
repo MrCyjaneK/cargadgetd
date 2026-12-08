@@ -189,6 +189,12 @@ type MD struct {
 	audioFocusOK    chan struct{}
 	audioFocusOnce  sync.Once
 	audioFocusGrant atomic.Bool
+	// upgradePending marks a GAIN request sent to take a ducked focus over: a
+	// refusal of that one is not a loss (see the response handler).
+	upgradePending atomic.Bool
+	// audioFocusLost is set when the unit refuses the audio, so the sender can
+	// back off instead of fighting the driver's choice of source.
+	audioFocusLost atomic.Bool
 
 	audioStarted atomic.Bool
 
@@ -888,14 +894,23 @@ func (m *MD) handle(channel uint8, flags uint8, payload []byte) error {
 		m.log.Printf("audio focus response state=%s body=%x", audioFocusStateName(state), body)
 		m.capturef("AUDIO_FOCUS", "granted=%v state=%s body=%x", granted, audioFocusStateName(state), body)
 		was := m.audioFocusGrant.Load()
-		if granted {
+		upgrade := m.upgradePending.Swap(false)
+		switch {
+		case granted:
 			m.audioFocusGrant.Store(true)
+			m.audioFocusLost.Store(false)
 			m.audioFocusOnce.Do(func() { close(m.audioFocusOK) })
 			if m.audioStarted.Load() && !was {
 				m.sendAudioStart()
 			}
-		} else {
+		case upgrade:
+			// We asked to take the unit's source over and it refused. That is not
+			// a loss: we are still ducked under it and still allowed to play, and
+			// clearing the grant here cut the music mid-song.
+			m.log.Printf("audio focus upgrade refused - staying ducked")
+		default:
 			m.audioFocusGrant.Store(false)
+			m.audioFocusLost.Store(true)
 			m.log.Printf("audio focus NOT granted - PCM must stop")
 		}
 		m.emit(Event{Type: "audio_focus", Payload: append([]byte{}, body...)})
@@ -1940,6 +1955,32 @@ func (m *MD) VideoStreaming() bool { return m.videoStreaming.Load() }
 func (m *MD) ConsumeForceVideoIDR() bool { return m.forceVideoIDR.Swap(false) }
 
 func (m *MD) AudioFocusGranted() bool { return m.audioFocusGrant.Load() }
+
+// AudioFocusLostByUnit reports that the unit refused the audio or took it away.
+func (m *MD) AudioFocusLostByUnit() bool { return m.audioFocusLost.Load() }
+
+// RequestDuckFocus asks the unit to keep its own source and lower it while we
+// speak, instead of switching to us. A plain GAIN takes the source away: on a VW
+// MIB3 the driver's MP3s stopped for every navigation prompt, and choosing Media
+// on the unit made the phone take it back a second later.
+func (m *MD) RequestDuckFocus() error { return m.audioFocusRequest(3, false) }
+
+// UpgradeToGain turns a ducked focus into a full one, for sound that turns out
+// to be music. A refusal keeps us ducked (see the response handler).
+func (m *MD) UpgradeToGain() error { return m.audioFocusRequest(1, true) }
+
+// ReleaseAudioFocus gives the unit's own source back, so its volume control and
+// its other sources belong to the driver again.
+func (m *MD) ReleaseAudioFocus() error {
+	m.audioFocusGrant.Store(false)
+	return m.audioFocusRequest(4, false)
+}
+
+func (m *MD) audioFocusRequest(typ int32, upgrade bool) error {
+	m.upgradePending.Store(upgrade)
+	m.log.Printf("audio focus request type=%d", typ)
+	return m.sendEnc(0, 0, MsgAudioFocusRequest, marshalProto(&aapb.AudioFocusRequest{RequestType: &typ}))
+}
 
 // audioFocusGrantsPCM reports whether PCM may flow for a GAL AudioFocusStateType.
 // GAIN=1, GAIN_TRANSIENT=2, LOSS=3, LOSS_TRANSIENT_CAN_DUCK=4, LOSS_TRANSIENT=5,
