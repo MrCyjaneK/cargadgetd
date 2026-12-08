@@ -28,6 +28,12 @@ type pcmOut struct {
 	opened atomic.Bool
 	openMu sync.Mutex
 
+	// drainBuf takes audio out of the mixer while the unit has been handed its
+	// own source back: without it PlayBlocking stalls the loopback, the queue
+	// stays full of silence and SoundWithin never sees the player's audio, so the
+	// focus is never asked for again.
+	drainBuf []int16
+
 	// Focus policy state, owned by focusTick (see there).
 	silent       bool
 	silentFrames int
@@ -48,8 +54,9 @@ func newPCMOut(md *session.MD, ui *shell.Shell, usb, want bool, tick time.Durati
 		dump: newPCMDumper("usb"),
 		// Nothing is playing when the channel opens: start as silent so the
 		// focus is handed back instead of held.
-		silent: true,
-		kick:   make(chan struct{}, 1),
+		silent:   true,
+		drainBuf: make([]int16, len(buf)),
+		kick:     make(chan struct{}, 1),
 	}
 }
 
@@ -139,7 +146,11 @@ func (p *pcmOut) withVideo(ts uint64) {
 		return
 	}
 	p.focusTick()
-	p.send(1, ts)
+	if !p.md.AudioFocusGranted() {
+		p.ui.Mixer().Mix(p.drainBuf)
+	} else {
+		p.send(1, ts)
+	}
 }
 
 // focusTick owns the audio focus, once per audio tick, before send. Three things
