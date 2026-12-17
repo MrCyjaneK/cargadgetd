@@ -3,8 +3,12 @@ package control
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
+	"log"
 	"net"
 	"sync"
+	"syscall"
+	"time"
 )
 
 // Server is a line-delimited JSON control plane.
@@ -37,8 +41,23 @@ func (s *Server) Handle(cmd string, h Handler) {
 	s.mu.Unlock()
 }
 
+// listenWait is how long Listen retries while the address is still in use.
+// A previous daemon that is still shutting down can hold the control port
+// for a few seconds; exiting at once left nobody serving the next session.
+var listenWait = 20 * time.Second
+
 func (s *Server) Listen(network, addr string) error {
 	ln, err := net.Listen(network, addr)
+	deadline := time.Now().Add(listenWait)
+	logged := false
+	for err != nil && errors.Is(err, syscall.EADDRINUSE) && time.Now().Before(deadline) {
+		if !logged {
+			log.Printf("control: %s in use - waiting up to %v for it to be freed", addr, listenWait)
+			logged = true
+		}
+		time.Sleep(250 * time.Millisecond)
+		ln, err = net.Listen(network, addr)
+	}
 	if err != nil {
 		return err
 	}

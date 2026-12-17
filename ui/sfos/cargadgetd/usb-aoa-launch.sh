@@ -156,15 +156,32 @@ restore_orient() {
 	rm -f "$ORIENT_STAMP"
 }
 
+# PIDs of cargadgetd-md, by /proc comm (see md_alive for why not pgrep).
+md_pids() {
+	for c in /proc/[0-9]*/comm; do
+		[ -r "$c" ] || continue
+		if [ "$(cat "$c" 2>/dev/null)" = "cargadgetd-md" ]; then
+			p=${c#/proc/}
+			echo "${p%/comm}"
+		fi
+	done
+}
+
 kill_md() {
 	# SIGTERM is not enough when the previous MD is blocked in an ep2 read
 	# and still holds the control port. The next start then exits with
 	# "address already in use" and nobody reads the new accessory.
+	# pgrep/pkill -f do not see cargadgetd-md from this unit, so kill and
+	# wait by /proc comm. The MD also retries a busy control port itself.
 	pkill -9 -f '/usr/share/cargadgetd/bin/cargadgetd-md' 2>/dev/null || true
+	for p in $(md_pids); do
+		kill -9 "$p" 2>/dev/null || true
+	done
 	i=0
-	while pgrep -f '/usr/share/cargadgetd/bin/cargadgetd-md' >/dev/null 2>&1; do
+	while md_alive; do
 		i=$((i + 1))
-		if [ "$i" -gt 20 ]; then
+		if [ "$i" -gt 100 ]; then
+			log "cargadgetd-md still running after 10s" | tee -a "$MD_LOG"
 			break
 		fi
 		sleep 0.1

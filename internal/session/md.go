@@ -199,6 +199,11 @@ type MD struct {
 
 	dbg         debuglog.Table
 	rxUnhandled bool
+
+	// lastRxUnix is when the last frame arrived from the head unit.
+	// pingSeen arms the link watchdog once the HU has started pinging.
+	lastRxUnix atomic.Int64
+	pingSeen   atomic.Bool
 }
 
 type outMsg struct {
@@ -247,6 +252,7 @@ func (m *MD) SetUSBBulk(v bool) {
 // Run drives the MD side until the connection fails.
 func (m *MD) Run() error {
 	go m.writer()
+	go m.watchLink()
 	err := m.reader()
 	m.doneOnce.Do(func() { close(m.done) }) // stop writer - one leaked per session otherwise
 	return err
@@ -294,6 +300,37 @@ func (m *MD) writer() {
 				}
 			}
 		}
+	}
+}
+
+// linkDeadAfter is how long the head unit may stay silent once it has
+// started pinging. It pings about once a second (logs show at most 2s
+// between pings). Over Wi-Fi a dead car does not fail our small writes,
+// so without this the session kept streaming video into a dead link.
+var linkDeadAfter = 8 * time.Second
+
+// watchLink ends the session when no frame has arrived from the head unit
+// for linkDeadAfter. Closing the transport unblocks the reader.
+func (m *MD) watchLink() {
+	tick := time.NewTicker(linkDeadAfter / 8)
+	defer tick.Stop()
+	for {
+		select {
+		case <-m.done:
+			return
+		case <-tick.C:
+		}
+		if !m.pingSeen.Load() {
+			continue
+		}
+		idle := time.Since(time.Unix(0, m.lastRxUnix.Load()))
+		if idle < linkDeadAfter {
+			continue
+		}
+		err := fmt.Errorf("link dead: nothing from head unit for %v", idle.Round(time.Second))
+		m.log.Printf("%v - ending session", err)
+		m.fail(err)
+		return
 	}
 }
 
@@ -697,6 +734,9 @@ func (m *MD) reader() error {
 		readStart := time.Now()
 		f, err := frame.Read(m.rw)
 		readDur := time.Since(readStart)
+		if err == nil {
+			m.lastRxUnix.Store(time.Now().UnixNano())
+		}
 		if err != nil {
 			m.log.Printf("handshake: read failed after %v frames=%d first=%v: %v",
 				time.Since(t0).Round(time.Millisecond), nFrames.Load(), gotFirst.Load(), err)
@@ -871,6 +911,7 @@ func (m *MD) handle(channel uint8, flags uint8, payload []byte) error {
 		// Never block the reader on ping - media USB writes can stall waiting for the HU,
 		// and a blocked reader cannot drain ep2 / reply, which deadlocks DHU (ping timeout
 		// + BAD_DECRYPT / stream broken). Control queue is prioritized in writer().
+		m.pingSeen.Store(true)
 		p := frame.PutU16(nil, MsgPingResponse)
 		p = append(p, body...)
 		m.log.Printf("ping_rx → pong_async body=%d", len(body))
